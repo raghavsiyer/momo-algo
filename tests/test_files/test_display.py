@@ -6,8 +6,8 @@ from unittest.mock import patch
 
 from config import SCORING_GROUPS
 from display import (
-    _print_stock_summary, format_live_weights, format_top_gainers,
-    format_tape, print_live_detail,
+    _levels_in_range, _print_stock_summary, format_live_weights,
+    format_order_book, format_top_gainers, format_tape, print_live_detail,
 )
 from strategy.scoring import build_groups
 
@@ -492,6 +492,67 @@ class TestFormatTopGainers(unittest.TestCase):
     def test_minute_scale_age_is_abbreviated(self):
         out = _plain(format_top_gainers([_Row("ACMR", 0)], age_secs=185.0))
         self.assertIn("3m ago", out.splitlines()[0])
+
+
+def _make_book_view(bids, asks, **over) -> SimpleNamespace:
+    """Duck-typed BookView with these (price, size) ladders, best first."""
+    ts = datetime(2026, 11, 24, 14, 30, 0, tzinfo=timezone.utc)
+    fields = dict(
+        symbol="TEST", bids=tuple(bids), asks=tuple(asks), depth_active=True,
+        l1_bid=bids[0][0] if bids else 0.0, l1_bid_size=100,
+        l1_ask=asks[0][0] if asks else 0.0, l1_ask_size=100,
+        last_price=2.0, last_book_ts=ts, last_event_ts=ts, captured_at=ts,
+        ofi_rolling=0, ofi_rate=0.0, ofi_normalized=0.0, ofi_norm_gate=0.0,
+        ofi_samples=0, ofi_window_secs=30, ofi_chop=0.0, ofi_intensity=0.0,
+        book_lean=0.0, book_lean_raw=0.0, book_depth_avg=9_999.0, quote_count=1,
+    )
+    fields.update(over)
+    return SimpleNamespace(**fields)
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\x1b\[[0-9;]*m", "", text)
+
+
+class TestOrderBookRange(unittest.TestCase):
+    """The ladder shows levels within 10% of each side's best price."""
+
+    BIDS = [(2.00, 500), (1.90, 400), (1.80, 300), (1.79, 200), (1.00, 100)]
+    ASKS = [(2.10, 500), (2.20, 400), (2.31, 300), (2.32, 200), (9.00, 100)]
+
+    def test_levels_past_the_edge_are_left_out_and_the_edge_stays(self):
+        self.assertEqual(_levels_in_range(self.BIDS, bids=True), self.BIDS[:3])
+        self.assertEqual(_levels_in_range(self.ASKS, bids=False), self.ASKS[:3])
+
+    def test_rounding_never_cuts_a_level_exactly_at_the_edge(self):
+        for n in range(1000, 100_000, 7):
+            best = n / 10_000
+            self.assertEqual(len(_levels_in_range([(best, 1), (round(best * 0.9, 6), 1)], bids=True)), 2, best)
+            self.assertEqual(len(_levels_in_range([(best, 1), (round(best * 1.1, 6), 1)], bids=False)), 2, best)
+
+    def test_each_side_goes_by_its_own_best_so_a_wide_spread_hides_neither(self):
+        out = _plain(format_order_book(_make_book_view([(1.00, 500)], [(3.00, 400)]), limit=0))
+        self.assertIn("1.0000", out)
+        self.assertIn("3.0000", out)
+
+    def test_the_ladder_leaves_them_out_and_the_reads_below_still_count_them(self):
+        out = _plain(format_order_book(_make_book_view(self.BIDS, self.ASKS), limit=0))
+        for shown in ("2.0000", "1.8000", "2.1000", "2.3100"):
+            self.assertIn(shown, out)
+        for hidden in ("1.7900", "1.0000", "2.3200", "9.0000"):
+            self.assertNotIn(hidden, out)
+        self.assertIn("avg 9,999 sh", out)
+
+    def test_a_limit_counts_the_levels_in_range(self):
+        out = _plain(format_order_book(_make_book_view(self.BIDS, self.ASKS), limit=2))
+        self.assertIn("1.9000", out)
+        self.assertNotIn("1.8000", out)
+
+    def test_zero_shows_everything_and_an_empty_side_is_empty(self):
+        with patch("display.BOOK_DISPLAY_MAX_RANGE", 0.0):
+            self.assertEqual(_levels_in_range(self.BIDS, bids=True), self.BIDS)
+        self.assertEqual(_levels_in_range((), bids=False), [])
+        format_order_book(_make_book_view(self.BIDS, []), limit=0)
 
 
 if __name__ == "__main__":

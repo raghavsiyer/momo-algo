@@ -30,6 +30,7 @@ from config import (
     SPLIT_SEVERE_RATIO,
     SECTORS_TIER1, SECTORS_TIER2, SECTORS_TIER3,
     IBKR_L2_MAX_DEPTH_SUBS,
+    BOOK_DISPLAY_MAX_RANGE,
     TAPE_ACCEL_ESTIMATOR,
     _g, _y, _r, _c, _dim, _b, _w,
     MarketClock,
@@ -1413,12 +1414,31 @@ def format_tape(view, *, limit: int) -> str:
     return "\n".join(lines)
 
 
+def _levels_in_range(levels, *, bids: bool) -> list:
+    """The *levels* (best first) within BOOK_DISPLAY_MAX_RANGE of the best one.
+
+    Each side goes by its own best price rather than a price in between, so a
+    wide spread never hides the inside quote.  A level exactly at the edge
+    stays.  A range of 0 or less shows everything.
+    """
+    if not levels or BOOK_DISPLAY_MAX_RANGE <= 0:
+        return list(levels)
+    best = levels[0][0]
+    if bids:
+        edge = best * (1.0 - BOOK_DISPLAY_MAX_RANGE) - 1e-9
+        return [lvl for lvl in levels if lvl[0] >= edge]
+    edge = best * (1.0 + BOOK_DISPLAY_MAX_RANGE) + 1e-9
+    return [lvl for lvl in levels if lvl[0] <= edge]
+
+
 def format_order_book(view, *, limit: int) -> str:
     """Format the live order book + OFI reads for `view.symbol`.
 
     Renders the L2 ladder the OFI tracker last diffed (bids green on the
-    left, asks red on the right, best price innermost) — the exact book
-    state the reported OFI was computed from, not a re-fetch.  Depth lines
+    left, asks red on the right, best price innermost) — the book state the
+    reported OFI was computed from, not a re-fetch, less the levels over
+    BOOK_DISPLAY_MAX_RANGE from each side's best, which the OFI and depth
+    reads below still count.  Depth lines
     are a scarce IBKR resource, so when no L2 feed is attached this falls
     back to the L1 NBBO and says so; OFI degrades the same way, from
     level-weighted deep OFI to L1 OFI.
@@ -1451,10 +1471,12 @@ def format_order_book(view, *, limit: int) -> str:
     lines = _flow_head(f"{view.symbol} Order Book", meta)
 
     if deep:
-        # limit <= 0 means "everything streamed" — the full ladder IBKR
-        # delivers on the depth line (IBKR_L2_ROWS per side, pre-aggregation).
-        bids = list(view.bids) if limit <= 0 else list(view.bids[:limit])
-        asks = list(view.asks) if limit <= 0 else list(view.asks[:limit])
+        # limit <= 0 means "everything in range" of what IBKR delivers on the
+        # depth line (IBKR_L2_ROWS per side, pre-aggregation).
+        bids = _levels_in_range(view.bids, bids=True)
+        asks = _levels_in_range(view.asks, bids=False)
+        if limit > 0:
+            bids, asks = bids[:limit], asks[:limit]
         peak = max([s for _, s in bids + asks] or [0])
         header = f"{'bid':>9} {'size':>8}     {'ask':<9} {'size':<8}"
         lines.append(f"   {' ' * 8} {_dim(header)}")

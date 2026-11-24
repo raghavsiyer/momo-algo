@@ -805,6 +805,11 @@ ROC_TS_PERIOD:      int   = 3      # number of T&S ticks in the ROC window
 # Order book — L2 quote size thresholds
 BOOK_ILLIQUID_MAX_SIZE: int =  50    # both sides <= this = thin / illiquid book
 BOOK_ILLIQUID_CONSEC:   int =   4    # consecutive thin-book events before flagging
+# `<TICKER> ofi` shows levels within this share of each side's best price (the
+# Quantower depth does the same). Display only: the OFI, depth and density reads
+# still count every level, since their thresholds were tuned on the full book.
+# 0 shows everything.
+BOOK_DISPLAY_MAX_RANGE: float = float(os.getenv("BOOK_DISPLAY_MAX_RANGE", "0.10"))
 
 # Order flow imbalance — OFI thresholds (exec/order_flow.py → confidence_scorer.py)
 #
