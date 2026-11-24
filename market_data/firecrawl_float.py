@@ -77,27 +77,58 @@ def site_symbol(symbol: str) -> str:
 
 def _number(text) -> float:
     try:
-        return float(str(text).replace(",", ""))
+        return float(str(text).replace(",", "").rstrip("%"))
     except (TypeError, ValueError):
         return math.nan
 
 
+def _item(statistics: dict, section: str, item_id: str) -> float:
+    for s in (statistics or {}).get("sections") or []:
+        if s.get("id") != section:
+            continue
+        for it in s.get("items") or []:
+            if it.get("id") == item_id:
+                return _number(it.get("hover") or it.get("value"))
+    return math.nan
+
+
+def ads_scale(statistics: dict) -> float:
+    """What to multiply the site's float and share count by: 1.0, or for some ADSs
+    the ADSs each ordinary share is.
+
+    As ScalpFeed's FloatFacts.AdsScale: SVRE on 2026-11-24 had a float of 83.56B,
+    SaverOne's ordinary shares, while each ADS is 43,200 of them. The site's short
+    interest counts ADSs and is also given as a share of those outstanding, so the
+    two say how many there are (37,917 at 1.520% is 2.49M). A float can't be more
+    than all the shares, so one over three times that many is in other units, and
+    so is the share count. A company with another class that doesn't trade has
+    more shares out than that too, but not float.
+    """
+    short_shares = _item(statistics, "shortSelling", "shortInterest")
+    short_percent = _item(statistics, "shortSelling", "shortShares")
+    flt = _item(statistics, "shares", "float")
+    outstanding = _item(statistics, "shares", "sharesout")
+    # The percentage has 3 decimals, so a smaller one would say too little.
+    if not (short_shares >= 100 and short_percent >= 0.05 and flt > 0 and outstanding > 0):
+        return 1.0
+    trading = short_shares / (short_percent / 100)
+    return trading / outstanding if flt > trading * 3 and outstanding > trading * 3 else 1.0
+
+
 def facts_from_statistics(statistics: dict, day: str, fetched_ms: int) -> dict:
-    """A cache entry from one answer's statistics."""
-    def item(section: str, item_id: str) -> float:
-        for s in (statistics or {}).get("sections") or []:
-            if s.get("id") != section:
-                continue
-            for it in s.get("items") or []:
-                if it.get("id") == item_id:
-                    return _number(it.get("hover") or it.get("value"))
-        return math.nan
+    """A cache entry from one answer's statistics, counted in ADSs where the site
+    counts the ordinary shares behind them (:func:`ads_scale`)."""
+    scale = ads_scale(statistics)
+
+    def shares(item_id: str) -> float:
+        n = _item(statistics, "shares", item_id)
+        return n if scale == 1.0 or math.isnan(n) else float(round(n * scale))
 
     return {
         "day": day,
-        "float": item("shares", "float"),
-        "sharesOut": item("shares", "sharesout"),
-        "averageVolume": item("stockPrice", "averageVolume"),
+        "float": shares("float"),
+        "sharesOut": shares("sharesout"),
+        "averageVolume": _item(statistics, "stockPrice", "averageVolume"),
         "fetchedMs": fetched_ms,
     }
 

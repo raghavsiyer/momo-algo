@@ -138,6 +138,46 @@ def test_writes_merge_with_scalpfeeds_entries(setup):
     assert raw["GMM"]["sharesOut"] is None  # NaN goes back out as null, which ScalpFeed reads
 
 
+def _short(flt, outstanding, shorted, percent):
+    """Statistics with a short interest, which counts the shares that trade."""
+    return {"sections": [
+        {"id": "shares", "items": [{"hover": outstanding, "id": "sharesout"}, {"hover": flt, "id": "float"}]},
+        {"id": "stockPrice", "items": [{"hover": "9,000,000", "id": "averageVolume"}]},
+        {"id": "shortSelling", "items": [{"hover": shorted, "id": "shortInterest"}, {"hover": percent, "id": "shortShares"}]},
+    ]}
+
+
+def test_an_ads_counted_in_ordinary_shares_is_counted_in_adss():
+    facts = ff.facts_from_statistics(_short("80,000,000,000", "100,000,000,000", "40,000", "1.600%"), "2026-11-24", 1)
+    assert (facts["float"], facts["sharesOut"], facts["averageVolume"]) == (2_000_000, 2_500_000, 9_000_000)
+    # SVRE: the same numbers ScalpFeed's harness checks.
+    svre = ff.facts_from_statistics(_short("83,560,053,168", "101,814,335,346", "37,917", "1.520%"), "2026-11-24", 1)
+    assert (svre["float"], svre["sharesOut"]) == (2_047_294, 2_494_539)
+
+
+@pytest.mark.parametrize("statistics", [
+    _short("1,728,837", "1,731,736", "28,526", "1.647%"),              # the short interest agrees
+    _short("20,000,000", "200,000,000", "1,000,000", "4.000%"),        # another class that doesn't trade
+    _short("8,557", "11,456", "28,526", "1.647%"),                     # too small: out of date after a reverse split
+    _short("80,000,000,000", "100,000,000,000", "n/a", "n/a"),         # no short interest
+    _short("80,000,000,000", "100,000,000,000", "0", "0.000%"),
+    _short("80,000,000,000", "100,000,000,000", "40", "1.600%"),       # too little to go by
+    _short("n/a", "100,000,000,000", "40,000", "1.600%"),              # no float
+    {}, None,
+])
+def test_other_floats_are_left_alone(statistics):
+    assert ff.ads_scale(statistics) == 1.0
+
+
+def test_an_adss_float_from_a_lookup_is_the_adss(setup):
+    client, fake, _ = setup
+    answer = {"success": True, "data": {"alexandria": [{"provider": "stockanalysis-com", "capability": "securities/stock_statistics",
+                                                        "creditsCost": 5, "data": _short("80,000,000,000", "100,000,000,000", "40,000", "1.600%")}]}}
+    fake.answers["ADST"] = (200, json.dumps(answer))
+    found = client.get_float("ADST")
+    assert found is not None and found.float_shares == 2_000_000 and found.outstanding_shares == 2_500_000
+
+
 def test_eastern_day_boundary():
     assert ff.eastern_day(datetime(2026, 11, 16, 3, 0, tzinfo=timezone.utc)) == "2026-11-15"
     assert ff.eastern_day(datetime(2026, 11, 16, 9, 0, tzinfo=timezone.utc)) == "2026-11-16"
