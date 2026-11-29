@@ -1825,7 +1825,7 @@ class StockEvaluator:
         return 0.0
 
     @staticmethod
-    def _daily_pct(df_daily: Optional[pd.DataFrame]) -> float:
+    def _daily_pct(df_daily: Optional[pd.DataFrame]) -> Optional[float]:
         """Daily base risk (%) over recent bars.
 
         Uses up to 20 completed daily bars before today.  The base risk starts with
@@ -1833,9 +1833,15 @@ class StockEvaluator:
         clearly trending down and closing near its lows.  Lower remains better
         for the LINEAR_MIN scorer, but a controlled selloff no longer looks
         like a tight consolidation just because the high/low range compressed.
+
+        Returns None when the daily history is missing or unusable.  0.0 is a
+        real measurement (a perfectly flat base, LINEAR_MIN quality 1.0), so
+        it must not double as "no data": None leaves ``daily_trend``
+        unevaluated, and the group scores it neutral (0.5) like a missing
+        float or RVOL.
         """
         if df_daily is None or len(df_daily) < 2:
-            return 0.0
+            return None
         try:
             if "ts" in df_daily.columns:
                 daily_ts = pd.to_datetime(df_daily["ts"], errors="coerce", utc=True)
@@ -1844,13 +1850,13 @@ class StockEvaluator:
             else:
                 prior = df_daily.iloc[:-1].iloc[-20:]
             if prior.empty:
-                return 0.0
+                return None
 
             closes = pd.to_numeric(prior["close"], errors="coerce").dropna()
             highs = pd.to_numeric(prior["high"], errors="coerce").dropna()
             lows = pd.to_numeric(prior["low"], errors="coerce").dropna()
             if closes.empty or highs.empty or lows.empty:
-                return 0.0
+                return None
 
             max_high = float(highs.max())
             min_low = float(lows.min())
@@ -1858,7 +1864,7 @@ class StockEvaluator:
             start_close = float(closes.iloc[0])
             end_close = float(closes.iloc[-1])
             if avg_close <= 0 or min_low <= 0 or start_close <= 0 or max_high <= 0:
-                return 0.0
+                return None
 
             range_pct = (max_high - min_low) / avg_close * 100.0
             window_return_pct = (end_close - start_close) / start_close * 100.0
@@ -1878,7 +1884,7 @@ class StockEvaluator:
 
             return range_pct + selloff_penalty
         except Exception:
-            return 0.0
+            return None
 
     @staticmethod
     def _above_200(price: float, df_daily: Optional[pd.DataFrame]) -> float:
