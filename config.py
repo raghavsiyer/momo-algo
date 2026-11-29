@@ -1445,6 +1445,23 @@ SIM_EXIT_LAPSE_SUSTAIN_SECS: float = 3.0  # PROVEN phase: pressure_reversal / ac
 SIM_TRAIL_PEAK_ARM_PCT:     float = 0.03  # peak must exceed max(fill, level) by this to arm
 SIM_TRAIL_PEAK_GIVEBACK_PCT: float = 0.03 # peak-reversal giveback fraction off the armed peak
 
+# Previous-candle stop (user 2026-11-29: "set a stop as the low of the previous
+# candle; timeframe depends on the timeframe of the setup ... and it's a
+# trailing stop (for every new candle)"). At fill, the stop is the low of the
+# last CLOSED candle on the trade's setup timeframe (the forming candle is the
+# entry candle; the one before it is "previous"). Then, every time a new
+# candle closes on that timeframe, the stop ratchets up to that candle's low —
+# never down (a closed low under the current stop, e.g. the entry candle
+# dipping before the fill, leaves it where it is). A print strictly below the
+# stop exits immediately — a price FACT like the structural stop: no dwell, no
+# flow confirmation, both exit regimes. Not armed at fill when the previous
+# low is at/above the fill (it would fire on the next print); the trail then
+# arms it at the next candle close. The other exits still apply throughout.
+SIM_PREV_CANDLE_STOP_ENABLED: bool = os.getenv("SIM_PREV_CANDLE_STOP", "1").lower() in ("1", "true")
+SIM_PREV_CANDLE_STOP_TRAIL: bool = os.getenv("SIM_PREV_CANDLE_STOP_TRAIL", "1").lower() in ("1", "true")
+                                          # False = stop stays at the at-fill low for the whole trade.
+SIM_PREV_CANDLE_STOP_FALLBACK_TF: str = "1min"  # candle timeframe when the setup has none
+
 # Exit signal thresholds
 SIM_EXIT_SELL_RATIO_MIN:    float = 0.60  # sell/(buy+sell) ratio for exit (60% sells = seller dominance)
 # Accel-collapse exit floor, estimator-conditional (percentile-matched on the same

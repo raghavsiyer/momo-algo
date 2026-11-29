@@ -2544,5 +2544,42 @@ class TestSetupOutcomeVolumeSignificance(unittest.TestCase):
         self.assertEqual(scorer._tf_pa_masses["10s"], 0.0)
 
 
+class TestPrevCandleLookup(unittest.TestCase):
+    """DynamicScorer._prev_candle feeds the sim engine's previous-candle stop:
+    (open ts, low) of the candle BEFORE the forming one on a timeframe. The ts
+    advancing is what moves the trailing stop."""
+
+    def test_returns_candle_before_forming_bar(self):
+        scorer = _make_scorer()
+        t0 = datetime(2026, 6, 2, 14, 30, tzinfo=timezone.utc)
+        scorer._tf_buf.on_tick(5.00, 100, t0)
+        scorer._tf_buf.on_tick(4.90, 100, t0 + timedelta(seconds=30))
+        scorer._tf_buf.on_tick(5.10, 100, t0 + timedelta(seconds=61))
+        self.assertEqual(scorer._prev_candle("1min"), (t0, 4.90))
+
+    def test_advances_when_the_next_candle_closes(self):
+        scorer = _make_scorer()
+        t0 = datetime(2026, 6, 2, 14, 30, tzinfo=timezone.utc)
+        scorer._tf_buf.on_tick(5.00, 100, t0)
+        scorer._tf_buf.on_tick(5.10, 100, t0 + timedelta(seconds=61))
+        scorer._tf_buf.on_tick(5.05, 100, t0 + timedelta(seconds=90))
+        scorer._tf_buf.on_tick(5.20, 100, t0 + timedelta(seconds=121))
+        self.assertEqual(scorer._prev_candle("1min"), (t0 + timedelta(minutes=1), 5.05))
+
+    def test_none_before_any_candle_closes(self):
+        scorer = _make_scorer()
+        t0 = datetime(2026, 6, 2, 14, 30, tzinfo=timezone.utc)
+        scorer._tf_buf.on_tick(5.00, 100, t0)
+        self.assertIsNone(scorer._prev_candle("1min"))
+
+    def test_engine_is_wired_to_the_lookup(self):
+        # Pre-set logger so building the engine never opens a real sim log.
+        with patch("strategy.confidence_scorer.SIM_ENABLED", True), \
+             patch("exec.engine.SimulationEngine._logger", MagicMock()):
+            scorer = _make_scorer()
+        self.assertIsNotNone(scorer._sim_engine)
+        self.assertEqual(scorer._sim_engine._prev_candle_fn, scorer._prev_candle)
+
+
 if __name__ == "__main__":
     unittest.main()
