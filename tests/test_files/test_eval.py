@@ -191,11 +191,35 @@ class TestDailyPct(unittest.TestCase):
         """Build a DataFrame with high=close, low=close for simple cases."""
         return pd.DataFrame({"close": closes, "high": closes, "low": closes})
 
-    def test_none_returns_zero(self):
-        self.assertEqual(StockEvaluator._daily_pct(None), 0.0)
+    def test_none_returns_none(self):
+        # Missing history is "no data", not 0.0 — 0.0 means a perfectly flat
+        # base and would score the best possible daily_trend quality.
+        self.assertIsNone(StockEvaluator._daily_pct(None))
 
-    def test_too_short_returns_zero(self):
-        self.assertEqual(StockEvaluator._daily_pct(self._df([1.0])), 0.0)
+    def test_too_short_returns_none(self):
+        self.assertIsNone(StockEvaluator._daily_pct(self._df([1.0])))
+
+    def test_unusable_prices_return_none(self):
+        self.assertIsNone(StockEvaluator._daily_pct(self._df([0.0, 0.0, 0.0])))
+
+    def test_missing_daily_history_scores_daily_trend_neutral(self):
+        evaluator = StockEvaluator.__new__(StockEvaluator)
+        ev = evaluator._build_evaluation(
+            price=3.0, volume=1_000_000, rvol_1day=10.0, news_count=0,
+            float_m=5.0, df_daily=None,
+        )
+        daily_var = ev.stock_eval.get("daily_trend")
+        assert daily_var is not None
+        self.assertIsNone(daily_var.value)
+        # Unevaluated non-optional var counts at neutral 0.5 in the group score.
+        others = [
+            v for v in ev.stock_eval.variables
+            if v.name != "daily_trend" and v.value is not None
+        ]
+        expected = (
+            sum(v.weight * v.quality for v in others) + daily_var.weight * 0.5
+        ) / (sum(v.weight for v in others) + daily_var.weight)
+        self.assertAlmostEqual(ev.stock_eval.score, expected)
 
     def test_uptrend(self):
         # Range = (110-100)/105 * 100 ~= 9.52, but last bar excluded so prior=[100..108]

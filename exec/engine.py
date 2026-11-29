@@ -20,7 +20,7 @@ import threading
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone, timedelta
-from typing import Optional, TYPE_CHECKING
+from typing import Callable, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from exec.order_flow import OrderFlowTracker
@@ -71,6 +71,18 @@ _FILL_LATENCY = timedelta(milliseconds=SIM_FILL_LATENCY_MS) if SIM_LATENCY_FILL 
 # trip; dwell delays the decision itself. See config.SIM_ENTRY_DWELL_SECS.
 _ENTRY_DWELL = timedelta(seconds=max(0.0, SIM_ENTRY_DWELL_SECS))
 _EXIT_DWELL = timedelta(seconds=max(0.0, SIM_EXIT_DWELL_SECS))
+
+# Candle-buffer timeframe labels (DynamicScorer._MultiTFCandleBuffer). Setup
+# timeframes arrive as pattern labels ("1min") but tolerate score keys ("1m").
+_CANDLE_TFS = ("10sec", "1min", "2min", "5min")
+_CANDLE_TF_ALIASES = {"10s": "10sec", "1m": "1min", "2m": "2min", "5m": "5min"}
+
+
+def _stop_candle_tf(setup_timeframe: str, fallback: str) -> str:
+    """Candle timeframe for the previous-candle stop: the setup's own TF."""
+    tf = (setup_timeframe or "").strip().lower()
+    tf = _CANDLE_TF_ALIASES.get(tf, tf)
+    return tf if tf in _CANDLE_TFS else fallback
 
 
 @dataclass(slots=True)
@@ -128,6 +140,18 @@ class SimPosition:
     break_ts: Optional[datetime] = None
     proven: bool = False
     peak_price: float = 0.0
+    # Previous-candle stop (SIM_PREV_CANDLE_STOP_ENABLED): low of the last
+    # closed candle on the setup timeframe. Set at fill, then (with
+    # SIM_PREV_CANDLE_STOP_TRAIL) ratcheted up to each newly closed candle's
+    # low — never lowered. None = not armed (no candle provider/data yet, or
+    # the at-fill low was at/above the fill; trailing can still arm it).
+    # ref_ts = open time of the candle that last set/considered the stop, so
+    # each closed candle is applied once. moves = times the trail set it
+    # (raised it, or armed one the fill could not).
+    prev_candle_stop: Optional[float] = None
+    prev_candle_stop_tf: str = ""
+    prev_candle_stop_ref_ts: Optional[datetime] = None
+    prev_candle_stop_moves: int = 0
     # F8: depth-regime tracking over the hold. last_depth_active is seeded at
     # entry; depth_flips increments on every depth_active transition (LRU
     # eviction / 30s book staleness), so exit-rule regime changes mid-position
@@ -182,12 +206,19 @@ class SimulationEngine:
         ofi_tracker: "OrderFlowTracker",
         rmap: Optional["ResistanceMap"] = None,
         setup_logger: Optional[SetupSignalLogger] = None,
+        prev_candle_fn: Optional[Callable[[str], Optional[tuple[datetime, float]]]] = None,
     ) -> None:
         self._symbol = symbol
         self._entry = entry
         self._ofi = ofi_tracker
         self._rmap = rmap
         self._setup_logger = setup_logger
+        # Returns (open ts, low) of the candle before the forming one for a
+        # candle-buffer timeframe ("10sec" | "1min" | ...), or None. Supplied
+        # by the DynamicScorer and called from on_tick, i.e. under the
+        # scorer's lock that also guards its candle buffer. The open ts lets
+        # the trail apply each newly closed candle once. None = stop off.
+        self._prev_candle_fn = prev_candle_fn
         self._enabled = SIM_ENABLED
 
         # Local state (updated by caller)
@@ -458,6 +489,7 @@ class SimulationEngine:
         if pos.setup_level is None or fill_price >= pos.setup_level:
             pos.break_ts = now
         pos.peak_price = fill_price
+        self._arm_prev_candle_stop(pos, fill_price)
         SimulationEngine._positions[self._symbol] = pos
         # Opening a position hands control to the exit path — start its dwell
         # clean so arming observed before the fill cannot carry into the hold.
@@ -511,10 +543,81 @@ class SimulationEngine:
             )
 
         t_local = now.astimezone().strftime("%H:%M:%S")
+        stop_str = (
+            f"  {_dim('|')}  stop ${pos.prev_candle_stop:.4f} ({pos.prev_candle_stop_tf} prev low)"
+            if pos.prev_candle_stop is not None else ""
+        )
         logger.info(
             _g(f"[{self._symbol}] ▲ BUY  {shares} sh @ ${fill_price:.2f}  {t_local}") +
-            f"  {_dim('|')}  {' · '.join(sig.reasons)}"
+            f"  {_dim('|')}  {' · '.join(sig.reasons)}" + stop_str
         )
+
+    def _prev_candle(self, tf: str) -> Optional[tuple[datetime, float]]:
+        """(open ts, low) of the candle before the forming one, or None."""
+        if self._prev_candle_fn is None:
+            return None
+        try:
+            res = self._prev_candle_fn(tf)
+        except Exception:
+            logger.debug(f"[{self._symbol}] prev-candle lookup failed ({tf})", exc_info=True)
+            return None
+        if res is None or res[1] is None or res[1] <= 0:
+            return None
+        return res[0], float(res[1])
+
+    def _arm_prev_candle_stop(self, pos: SimPosition, fill_price: float) -> None:
+        """Set the initial previous-candle stop on a new position.
+
+        Stop = low of the last CLOSED candle on the setup's timeframe at fill
+        time. Left unarmed (None) when the feature is off, no candle provider
+        or closed candle exists, or that low is at/above the fill — a stop at
+        or above the entry would fire on the very next print. The trail
+        (:meth:`_trail_prev_candle_stop`) takes over from the next close.
+        """
+        import config as _config
+        if not _config.SIM_PREV_CANDLE_STOP_ENABLED or self._prev_candle_fn is None:
+            return
+        tf = _stop_candle_tf(pos.setup_timeframe, _config.SIM_PREV_CANDLE_STOP_FALLBACK_TF)
+        pos.prev_candle_stop_tf = tf
+        prev = self._prev_candle(tf)
+        if prev is None:
+            return
+        ts, low = prev
+        pos.prev_candle_stop_ref_ts = ts
+        if low >= fill_price:
+            logger.info(
+                f"[{self._symbol}] prev-candle stop not armed at fill: {tf} low "
+                f"${low:.4f} >= fill ${fill_price:.4f} (trail arms it on the next close)"
+            )
+            return
+        pos.prev_candle_stop = round(low, 4)
+
+    def _trail_prev_candle_stop(self, pos: SimPosition) -> None:
+        """Ratchet the stop to the low of each newly closed setup-TF candle.
+
+        Applies each closed candle once (by open time) and only ever RAISES
+        the stop: a candle whose low sits under the current stop — e.g. the
+        entry candle dipping below the prior low before the fill — leaves it
+        where it is. Also arms a stop that could not be set at fill.
+        """
+        import config as _config
+        if not _config.SIM_PREV_CANDLE_STOP_TRAIL or not pos.prev_candle_stop_tf:
+            return
+        prev = self._prev_candle(pos.prev_candle_stop_tf)
+        if prev is None:
+            return
+        ts, low = prev
+        if pos.prev_candle_stop_ref_ts is not None and ts <= pos.prev_candle_stop_ref_ts:
+            return  # no new closed candle since the last update
+        pos.prev_candle_stop_ref_ts = ts
+        low = round(low, 4)
+        if pos.prev_candle_stop is None or low > pos.prev_candle_stop:
+            pos.prev_candle_stop_moves += 1
+            pos.prev_candle_stop = low
+            logger.debug(
+                f"[{self._symbol}] prev-candle stop -> ${low:.4f} "
+                f"({pos.prev_candle_stop_tf} candle {ts:%H:%M:%S})"
+            )
 
     def _evaluate_exit(self) -> None:
         """Check exit conditions and simulate a sell if triggered."""
@@ -532,6 +635,34 @@ class SimulationEngine:
         import config as _config
         now = self._now()
         thesis = _config.SIM_EXIT_REGIME == "thesis_lifecycle"
+
+        # Previous-candle stop: a price FACT, first priority in both regimes.
+        # Trail first (a candle that just closed raises the stop before this
+        # print is judged), then fire on the first print strictly below it —
+        # no dwell (a broken low is not a flow blip), but it still honors the
+        # latency fill model like every other exit.
+        if _config.SIM_PREV_CANDLE_STOP_ENABLED:
+            self._trail_prev_candle_stop(pos)
+        stop = pos.prev_candle_stop
+        if (
+            stop is not None
+            and _config.SIM_PREV_CANDLE_STOP_ENABLED
+            and 0.0 < self._last_price < stop
+        ):
+            basis = (
+                f"trailed {pos.prev_candle_stop_moves}x" if pos.prev_candle_stop_moves
+                else "set at fill"
+            )
+            reason = (
+                f"prev_candle_stop: {self._last_price:.4f} < {stop:.4f} "
+                f"({pos.prev_candle_stop_tf} prev-candle low, {basis})"
+            )
+            self._exit_armed_ts = None
+            if SIM_LATENCY_FILL:
+                self._pending_sell = _PendingSell(signal_ts=now, reason=reason)
+                return
+            self._execute_sell(pos, reason)
+            return
 
         sig = evaluate_exit(
             entry=self._entry,

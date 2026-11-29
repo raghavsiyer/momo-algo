@@ -315,7 +315,7 @@ class StaticInputs:
     breaking_news: Optional[float] = None   # (sentiment+1)/2 ∈ [0,1], None = no news
     rvol_1day: Optional[float] = None      # 1-day RVOL (None = not found)
     price: float = 0.0
-    daily_trend: float = 0.0           # daily base risk (%) -- lower = cleaner consolidation
+    daily_trend: Optional[float] = None  # daily base risk (%) -- lower = cleaner consolidation (None = no usable daily bars)
 
 
 @dataclass(slots=True)
@@ -394,10 +394,15 @@ def combine_tf_scores(
 
     # alignment / conflict detection
     active_scores = {tf: s for tf, s in tf_scores.items() if tf != "2m" or PRICE_ACTION_TF_2M_ENABLED}
-    all_bullish = all(s >= 0.5 for s in active_scores.values())
-    all_bearish = all(s < 0.5 for s in active_scores.values())
+    if not active_scores:
+        return base  # only gated-out TFs (2m) — nothing to align or conflict
 
-    if all_bullish or all_bearish:
+    # The bonus rewards BULLISH agreement only. Multiplying an all-bearish
+    # base by a >1 bonus would lift it toward neutral — agreement that the
+    # move is failing must not soften the read. All-bearish falls through
+    # to the conflict check (which needs a bullish lower TF, so it returns
+    # the unadjusted base).
+    if all(s >= 0.5 for s in active_scores.values()):
         return min(1.0, base * PRICE_ACTION_TF_ALIGNMENT_BONUS)
 
     # conflict: higher TF bearish, lower TF bullish

@@ -162,6 +162,9 @@ def _hashed_constants() -> tuple:
     ("exit_lapse_sustain", config.SIM_EXIT_LAPSE_SUSTAIN_SECS),
     ("trail_peak_arm_pct", config.SIM_TRAIL_PEAK_ARM_PCT),
     ("trail_peak_giveback_pct", config.SIM_TRAIL_PEAK_GIVEBACK_PCT),
+    ("prev_candle_stop", config.SIM_PREV_CANDLE_STOP_ENABLED),
+    ("prev_candle_stop_trail", config.SIM_PREV_CANDLE_STOP_TRAIL),
+    ("prev_candle_stop_fallback_tf", config.SIM_PREV_CANDLE_STOP_FALLBACK_TF),
     )
 
 

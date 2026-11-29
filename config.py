@@ -288,6 +288,11 @@ SLOT_PIN_POSITION:   int = 3   # open (sim) position — exit logic needs data
 IBKR_TICK_MAX_REQUESTS_TRADES: int = int(os.getenv("IBKR_TICK_MAX_REQUESTS_TRADES", "24"))
 IBKR_TICK_MAX_REQUESTS_QUOTES: int = int(os.getenv("IBKR_TICK_MAX_REQUESTS_QUOTES", "8"))
 MARKET_DATA_ENABLED:    bool = TRADIER_ENABLED or IBKR_ENABLED
+# Float from stockanalysis.com through Firecrawl, first in the float chain
+# (market_data/firecrawl_float.py), sharing ~/.scalpfeed/float-cache.json with
+# the ScalpFeed Quantower connection. Key: apiKey in ~/.scalpfeed/firecrawl.json
+# or FIRECRAWL_API_KEY. 5 credits a lookup; a float is kept a week.
+FIRECRAWL_FLOAT_ENABLED: bool = os.getenv("FIRECRAWL_FLOAT_ENABLED", "true").lower() == "true"
 FMP_ENABLED:            bool = os.getenv("FMP_ENABLED", "true").lower() == "true"
 AV_ENABLED:             bool = os.getenv("AV_ENABLED", "true").lower() == "true"
 AV_NEWS_ENABLED:        bool = os.getenv("AV_NEWS_ENABLED", "false").lower() == "true"
@@ -800,6 +805,11 @@ ROC_TS_PERIOD:      int   = 3      # number of T&S ticks in the ROC window
 # Order book — L2 quote size thresholds
 BOOK_ILLIQUID_MAX_SIZE: int =  50    # both sides <= this = thin / illiquid book
 BOOK_ILLIQUID_CONSEC:   int =   4    # consecutive thin-book events before flagging
+# `<TICKER> ofi` shows levels within this share of each side's best price (the
+# Quantower depth does the same). Display only: the OFI, depth and density reads
+# still count every level, since their thresholds were tuned on the full book.
+# 0 shows everything.
+BOOK_DISPLAY_MAX_RANGE: float = float(os.getenv("BOOK_DISPLAY_MAX_RANGE", "0.10"))
 
 # Order flow imbalance — OFI thresholds (exec/order_flow.py → confidence_scorer.py)
 #
@@ -1434,6 +1444,23 @@ SIM_EXIT_LAPSE_SUSTAIN_SECS: float = 3.0  # PROVEN phase: pressure_reversal / ac
 # +22% winner at +3% (3% wiggles are normal breathing on these names).
 SIM_TRAIL_PEAK_ARM_PCT:     float = 0.03  # peak must exceed max(fill, level) by this to arm
 SIM_TRAIL_PEAK_GIVEBACK_PCT: float = 0.03 # peak-reversal giveback fraction off the armed peak
+
+# Previous-candle stop (user 2026-11-29: "set a stop as the low of the previous
+# candle; timeframe depends on the timeframe of the setup ... and it's a
+# trailing stop (for every new candle)"). At fill, the stop is the low of the
+# last CLOSED candle on the trade's setup timeframe (the forming candle is the
+# entry candle; the one before it is "previous"). Then, every time a new
+# candle closes on that timeframe, the stop ratchets up to that candle's low —
+# never down (a closed low under the current stop, e.g. the entry candle
+# dipping before the fill, leaves it where it is). A print strictly below the
+# stop exits immediately — a price FACT like the structural stop: no dwell, no
+# flow confirmation, both exit regimes. Not armed at fill when the previous
+# low is at/above the fill (it would fire on the next print); the trail then
+# arms it at the next candle close. The other exits still apply throughout.
+SIM_PREV_CANDLE_STOP_ENABLED: bool = os.getenv("SIM_PREV_CANDLE_STOP", "1").lower() in ("1", "true")
+SIM_PREV_CANDLE_STOP_TRAIL: bool = os.getenv("SIM_PREV_CANDLE_STOP_TRAIL", "1").lower() in ("1", "true")
+                                          # False = stop stays at the at-fill low for the whole trade.
+SIM_PREV_CANDLE_STOP_FALLBACK_TF: str = "1min"  # candle timeframe when the setup has none
 
 # Exit signal thresholds
 SIM_EXIT_SELL_RATIO_MIN:    float = 0.60  # sell/(buy+sell) ratio for exit (60% sells = seller dominance)

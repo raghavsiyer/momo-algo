@@ -1371,3 +1371,248 @@ class TestThesisLifecycleExit:
         engine.on_tick(price=5.03, bid=5.02, ask=5.04, last_atr=0.10,
                        event_ts=t0 + timedelta(seconds=4))
         assert "SIM" in SimulationEngine._positions
+
+
+class TestPrevCandleStop:
+    """Previous-candle stop: set at fill to the low of the last closed candle
+    on the setup timeframe, then trailed up to each newly closed candle's low
+    (never down); a print strictly below it exits at once, in both exit
+    regimes, regardless of what the flow meters read."""
+
+    def setup_method(self):
+        SimulationEngine._positions.clear()
+        SimulationEngine._trade_counts.clear()
+        SimulationEngine._last_trade_ts.clear()
+        SimulationEngine._traded_signal_keys.clear()
+        SimulationEngine._logger = MagicMock()
+        self._patches = [
+            patch("exec.engine.SIM_FILL_LATENCY_MS", 0),
+            patch("exec.engine.SIM_LATENCY_FILL", False),
+            patch("exec.engine._ENTRY_DWELL", timedelta(0)),
+            patch("exec.engine._EXIT_DWELL", timedelta(0)),
+            patch("config.SIM_EXIT_REGIME", "legacy"),
+            patch("config.SIM_PREV_CANDLE_STOP_ENABLED", True),
+            patch("config.SIM_PREV_CANDLE_STOP_TRAIL", True),
+        ]
+        for p in self._patches:
+            p.start()
+        # The fake candle buffer: (open ts, low) of the candle before the
+        # forming one. Tests advance it to simulate a new candle closing.
+        self.t0 = datetime.now(tz=timezone.utc)
+        self.candle = {"ts": self.t0 - timedelta(minutes=1), "low": 5.00}
+
+    def teardown_method(self):
+        for p in self._patches:
+            p.stop()
+
+    def _close_candle(self, low, minutes=1):
+        """A new candle closes: the 'previous' candle advances to it."""
+        self.candle = {"ts": self.candle["ts"] + timedelta(minutes=minutes), "low": low}
+
+    def _enter(self, low=5.00, setup_tf="1min"):
+        entry = _make_entry()
+        _make_entry_allowed(entry)
+        _make_setup_active(entry, score=60.0)
+        entry.setup_pattern_timeframe = setup_tf
+        ofi = _make_ofi_tracker(buy_prints=500, sell_prints=120)
+        requested: list[str] = []
+        self.candle["low"] = low
+
+        def candle_fn(tf):
+            requested.append(tf)
+            if self.candle["low"] is None:
+                return None
+            return self.candle["ts"], self.candle["low"]
+
+        engine = SimulationEngine(
+            symbol="SIM", entry=entry, ofi_tracker=ofi, prev_candle_fn=candle_fn,
+        )
+        engine.on_tick(price=5.05, bid=5.04, ask=5.06, last_atr=0.10, event_ts=self.t0)
+        assert "SIM" in SimulationEngine._positions
+        return engine, self.t0, SimulationEngine._positions["SIM"], requested
+
+    @staticmethod
+    def _sells():
+        fills = [c.args[0] for c in SimulationEngine._logger.log_fill.call_args_list]
+        return [f for f in fills if f.side == "SELL"]
+
+    def test_initial_stop_is_setup_timeframe_previous_low(self):
+        engine, t0, pos, requested = self._enter(low=5.00, setup_tf="10sec")
+        assert requested == ["10sec"]
+        assert pos.prev_candle_stop == 5.00
+        assert pos.prev_candle_stop_tf == "10sec"
+
+    def test_score_key_timeframe_label_is_normalized(self):
+        engine, t0, pos, requested = self._enter(setup_tf="5m")
+        assert requested == ["5min"]
+
+    def test_missing_setup_timeframe_uses_fallback(self):
+        import config as _config
+        engine, t0, pos, requested = self._enter(setup_tf="")
+        assert requested == [_config.SIM_PREV_CANDLE_STOP_FALLBACK_TF]
+
+    def test_print_below_low_exits_instantly_on_bullish_tape(self):
+        engine, t0, pos, _ = self._enter(low=5.00)
+        # Tape still buy-dominant — only the stop can close this.
+        engine.on_tick(price=4.99, bid=4.98, ask=5.00, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=2))
+        assert "SIM" not in SimulationEngine._positions
+        sells = self._sells()
+        assert len(sells) == 1
+        assert sells[0].exit_reason.startswith("prev_candle_stop:")
+
+    def test_print_at_the_low_holds(self):
+        engine, t0, pos, _ = self._enter(low=5.00)
+        engine.on_tick(price=5.00, bid=4.99, ask=5.01, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=2))
+        assert "SIM" in SimulationEngine._positions
+
+    def test_low_at_or_above_fill_is_not_armed(self):
+        engine, t0, pos, _ = self._enter(low=5.10)
+        assert pos.prev_candle_stop is None
+        engine.on_tick(price=5.05, bid=5.04, ask=5.06, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=2))
+        assert "SIM" in SimulationEngine._positions
+
+    def test_no_closed_candle_is_not_armed(self):
+        engine, t0, pos, _ = self._enter(low=None)
+        assert pos.prev_candle_stop is None
+
+    def test_disabled_flag_leaves_stop_unarmed(self):
+        with patch("config.SIM_PREV_CANDLE_STOP_ENABLED", False):
+            engine, t0, pos, requested = self._enter(low=5.00)
+            assert requested == []
+            assert pos.prev_candle_stop is None
+            engine.on_tick(price=4.99, bid=4.98, ask=5.00, last_atr=0.10,
+                           event_ts=t0 + timedelta(seconds=2))
+            assert "SIM" in SimulationEngine._positions
+
+    def test_no_provider_leaves_stop_unarmed(self):
+        entry = _make_entry()
+        _make_entry_allowed(entry)
+        _make_setup_active(entry, score=60.0)
+        ofi = _make_ofi_tracker(buy_prints=500, sell_prints=120)
+        engine = SimulationEngine(symbol="SIM", entry=entry, ofi_tracker=ofi)
+        engine.on_tick(price=5.05, bid=5.04, ask=5.06, last_atr=0.10,
+                       event_ts=datetime.now(tz=timezone.utc))
+        assert SimulationEngine._positions["SIM"].prev_candle_stop is None
+
+    def test_thesis_regime_also_honors_the_stop(self):
+        with patch("config.SIM_EXIT_REGIME", "thesis_lifecycle"):
+            engine, t0, pos, _ = self._enter(low=5.03)
+            # Above the thesis band-floor stop, below the previous low.
+            assert pos.setup_band_floor is not None
+            assert 5.02 > pos.setup_band_floor * 0.995
+            engine.on_tick(price=5.02, bid=5.01, ask=5.03, last_atr=0.10,
+                           event_ts=t0 + timedelta(seconds=1))
+            assert "SIM" not in SimulationEngine._positions
+            assert self._sells()[0].exit_reason.startswith("prev_candle_stop:")
+
+    def test_latency_fill_defers_the_stop_sell(self):
+        with patch("exec.engine.SIM_LATENCY_FILL", False):
+            engine, t0, pos, _ = self._enter(low=5.00)
+        with patch("exec.engine.SIM_LATENCY_FILL", True), \
+             patch("exec.engine._FILL_LATENCY", timedelta(milliseconds=200)):
+            t1 = t0 + timedelta(seconds=2)
+            engine.on_tick(price=4.99, bid=4.98, ask=5.00, last_atr=0.10, event_ts=t1)
+            assert "SIM" in SimulationEngine._positions  # pending, not filled
+            engine.on_tick(price=4.98, bid=4.97, ask=4.99, last_atr=0.10,
+                           event_ts=t1 + timedelta(milliseconds=250))
+            assert "SIM" not in SimulationEngine._positions
+            assert self._sells()[0].exit_reason.startswith("prev_candle_stop:")
+
+    # --- Trailing: every new closed candle on the setup TF ---------------
+
+    def test_trail_raises_stop_on_each_new_candle(self):
+        engine, t0, pos, _ = self._enter(low=5.00)
+        self._close_candle(low=5.03)  # entry candle closes higher
+        engine.on_tick(price=5.06, bid=5.05, ask=5.07, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=61))
+        assert pos.prev_candle_stop == 5.03 and pos.prev_candle_stop_moves == 1
+        self._close_candle(low=5.05)
+        engine.on_tick(price=5.08, bid=5.07, ask=5.09, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=121))
+        assert pos.prev_candle_stop == 5.05 and pos.prev_candle_stop_moves == 2
+        assert "SIM" in SimulationEngine._positions
+        # 5.04 would have held against the at-fill 5.00 stop; the trail exits it.
+        engine.on_tick(price=5.04, bid=5.03, ask=5.05, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=125))
+        assert "SIM" not in SimulationEngine._positions
+        reason = self._sells()[0].exit_reason
+        assert reason.startswith("prev_candle_stop: 5.0400 < 5.0500")
+        assert "trailed 2x" in reason
+
+    def test_trail_never_lowers_the_stop(self):
+        # Entry candle dipped below the prior low before the fill: its close
+        # must not loosen the stop.
+        engine, t0, pos, _ = self._enter(low=5.00)
+        self._close_candle(low=4.95)
+        engine.on_tick(price=5.06, bid=5.05, ask=5.07, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=61))
+        assert pos.prev_candle_stop == 5.00 and pos.prev_candle_stop_moves == 0
+        assert pos.prev_candle_stop_ref_ts == self.candle["ts"]
+
+    def test_same_candle_is_applied_once(self):
+        engine, t0, pos, _ = self._enter(low=5.00)
+        # Same "previous" candle on a later print (no new close) — even if
+        # its reported low changed, the stop does not move.
+        self.candle["low"] = 5.04
+        engine.on_tick(price=5.06, bid=5.05, ask=5.07, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=10))
+        assert pos.prev_candle_stop == 5.00
+
+    def test_trail_arms_a_stop_the_fill_could_not(self):
+        engine, t0, pos, _ = self._enter(low=5.10)  # prior low above the fill
+        assert pos.prev_candle_stop is None
+        self._close_candle(low=5.02)
+        engine.on_tick(price=5.05, bid=5.04, ask=5.06, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=61))
+        assert pos.prev_candle_stop == 5.02
+        engine.on_tick(price=5.01, bid=5.00, ask=5.02, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=62))
+        assert "SIM" not in SimulationEngine._positions
+        assert "trailed 1x" in self._sells()[0].exit_reason
+
+    def test_trail_off_keeps_the_fill_stop(self):
+        with patch("config.SIM_PREV_CANDLE_STOP_TRAIL", False):
+            engine, t0, pos, _ = self._enter(low=5.00)
+            self._close_candle(low=5.04)
+            engine.on_tick(price=5.05, bid=5.04, ask=5.06, last_atr=0.10,
+                           event_ts=t0 + timedelta(seconds=61))
+            assert pos.prev_candle_stop == 5.00
+            assert "SIM" in SimulationEngine._positions
+            engine.on_tick(price=4.99, bid=4.98, ask=5.00, last_atr=0.10,
+                           event_ts=t0 + timedelta(seconds=62))
+            assert "set at fill" in self._sells()[0].exit_reason
+
+    def test_trail_uses_the_setup_timeframe(self):
+        engine, t0, pos, requested = self._enter(low=5.00, setup_tf="10sec")
+        self._close_candle(low=5.03, minutes=0)
+        self.candle["ts"] += timedelta(seconds=10)
+        engine.on_tick(price=5.06, bid=5.05, ask=5.07, last_atr=0.10,
+                       event_ts=t0 + timedelta(seconds=11))
+        assert set(requested) == {"10sec"}
+        assert pos.prev_candle_stop == 5.03
+
+
+class TestCandleBufferPreviousBar:
+    def test_last_closed_bar_before_skips_bars_at_or_after_ts(self):
+        from strategy.confidence_scorer import _MultiTFCandleBuffer
+        from market_data.tradier_rest import OHLCVCandle
+
+        buf = _MultiTFCandleBuffer("SIM")
+        t0 = datetime(2026, 6, 2, 14, 30, tzinfo=timezone.utc)
+        buf.on_tick(5.00, 100, t0)
+        buf.on_tick(4.90, 100, t0 + timedelta(seconds=30))
+        buf.on_tick(5.10, 100, t0 + timedelta(seconds=61))  # closes the t0 1min bar
+        cur = buf.current_bar("1min")
+        assert cur is not None and cur.ts == t0 + timedelta(minutes=1)
+        prev = buf.last_closed_bar_before("1min", cur.ts)
+        assert prev is not None and prev.ts == t0 and prev.low == 4.90
+
+        # A seeded bar at/after the forming bar must never read as "previous".
+        future = OHLCVCandle(symbol="SIM", ts=t0 + timedelta(minutes=2), open=6.0,
+                             high=6.0, low=6.0, close=6.0, volume=1, interval="1min")
+        buf._bars["1min"].append(future)
+        assert buf.last_closed_bar_before("1min", cur.ts).ts == t0
+        assert buf.last_closed_bar_before("1min", None).ts == future.ts

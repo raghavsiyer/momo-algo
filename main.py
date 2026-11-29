@@ -457,7 +457,7 @@ _top_limit: int = _TOP_LIMIT_DEFAULT  # `top N` overrides for the current view
 # Both read straight off the symbol's DynamicScorer, so they only exist for
 # tickers already being streamed — neither opens a subscription.
 # 0 = "everything streamed": tape shows the full rolling print window, ofi
-# shows the full ladder the depth line delivers. An explicit N caps rows.
+# shows every level within BOOK_DISPLAY_MAX_RANGE. An explicit N caps rows.
 _TAPE_ROWS_DEFAULT: int = 0
 _OFI_LEVELS_DEFAULT: int = 0
 _tape_active: dict[str, int] = {}   # `<TICKER> tape [rows]`

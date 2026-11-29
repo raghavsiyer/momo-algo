@@ -183,6 +183,19 @@ class TestCombineTfScores:
         base = (0.40 * 0.3 + 0.20 * 0.7 + 0.15 * 0.8) / w_sum
         assert result == pytest.approx(base * 0.7, abs=0.01)
 
+    def test_all_bearish_gets_no_alignment_bonus(self):
+        # Agreement that the move is failing must not lift the score toward
+        # neutral: all-bearish returns the plain weighted base.
+        scores = {"5m": 0.3, "1m": 0.4, "10s": 0.2}
+        result = combine_tf_scores(scores)
+        base = (0.40 * 0.3 + 0.20 * 0.4 + 0.15 * 0.2) / (0.40 + 0.20 + 0.15)
+        assert result == pytest.approx(base)
+
+    def test_only_gated_out_tf_returns_neutral_base(self):
+        # 2m is disabled, so a 2m-only input has nothing to blend or align:
+        # neutral 0.5, not 0.5 * alignment bonus.
+        assert combine_tf_scores({"2m": 0.9}) == pytest.approx(0.5)
+
     def test_empty_returns_neutral(self):
         assert combine_tf_scores({}) == 0.5
 

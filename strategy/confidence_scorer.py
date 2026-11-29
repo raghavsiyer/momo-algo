@@ -596,6 +596,25 @@ class _MultiTFCandleBuffer:
             return None
         return bars[-1]
 
+    def last_closed_bar_before(
+        self, timeframe: str, ts: Optional[datetime]
+    ) -> Optional[OHLCVCandle]:
+        """Most recent closed bar for *timeframe* that opened strictly before *ts*.
+
+        ``ts=None`` behaves like :meth:`last_closed_bar`. Guards consumers
+        that need "the candle before this one" against a seeded bar at/after
+        the forming bar (backtest re-seeds whole-session context).
+        """
+        bars = self._bars.get(timeframe)
+        if not bars:
+            return None
+        if ts is None:
+            return bars[-1]
+        for bar in reversed(bars):
+            if bar.ts < ts:
+                return bar
+        return None
+
     def seed(self, timeframe: str, candles: list[OHLCVCandle]) -> None:
         """
         Backfill historical candles from REST into the buffer.
@@ -1130,7 +1149,21 @@ class DynamicScorer:
                 ofi_tracker=self._ofi_tracker,
                 rmap=self._rmap,
                 setup_logger=self._setup_logger,
+                prev_candle_fn=self._prev_candle,
             )
+
+    def _prev_candle(self, timeframe: str) -> Optional[tuple[datetime, float]]:
+        """(open ts, low) of the candle before the forming one on *timeframe*.
+
+        The SimulationEngine's previous-candle stop lookup, read at fill and
+        on every print in a position (the trail moves when the ts advances).
+        Called from ``SimulationEngine.on_tick``, which runs inside
+        ``_on_timesale`` under ``self._lock`` — the same lock that guards
+        ``self._tf_buf``.
+        """
+        cur = self._tf_buf.current_bar(timeframe)
+        bar = self._tf_buf.last_closed_bar_before(timeframe, cur.ts if cur is not None else None)
+        return (bar.ts, float(bar.low)) if bar is not None else None
 
     # ------------------------------------------------------------------
     # Public API

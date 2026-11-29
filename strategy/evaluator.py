@@ -59,9 +59,10 @@ from market_data.finnhub_client import FinnhubClient, FinnhubNewsArticle
 from market_data.finbert_client import FinBERTClient
 from market_data.brave_client import BraveNewsClient
 from market_data.momo_client import MomoClient
+from market_data.firecrawl_float import FirecrawlFloatClient
 from config import (
     MARKET_DATA_ENABLED, AV_ENABLED, FINNHUB_ENABLED, FINBERT_ENABLED,
-    BRAVE_ENABLED, FMP_ENABLED,
+    BRAVE_ENABLED, FMP_ENABLED, FIRECRAWL_FLOAT_ENABLED,
     _dim,
     # Stage 1 thresholds
     PRICE_MIN, PRICE_MAX, CHANGE_PCT_MIN,
@@ -628,6 +629,7 @@ class StockEvaluator:
         self._tradier   = get_historical_client()
         self._av        = None if not AV_ENABLED else AlphaVantageClient()
         self._fmp       = None if not FMP_ENABLED else FMPClient()
+        self._firecrawl = FirecrawlFloatClient() if FIRECRAWL_FLOAT_ENABLED else None
         self._finnhub   = FinnhubClient()
         self._finbert   = FinBERTClient()
         self._brave     = BraveNewsClient()
@@ -1301,6 +1303,19 @@ class StockEvaluator:
                     free_float_pct=100.0,
                     source="cache",
                 )
+            # stockanalysis.com through Firecrawl first, from the cache shared
+            # with ScalpFeed when either has looked the symbol up this week.
+            # Since 2026-11-18 AV's OVERVIEW is premium on this key, FMP's
+            # shares-float covers large caps only, and Momo's livequote doesn't
+            # answer; they stay below as fallbacks.
+            if getattr(self, "_firecrawl", None) is not None:
+                try:
+                    fc_float = self._firecrawl.get_float(symbol)
+                except Exception as exc:
+                    logger.warning(f"[{symbol}] Firecrawl float error: {type(exc).__name__}")
+                    fc_float = None
+                if fc_float and fc_float.float_shares_m > 0:
+                    return fc_float
             if use_av_float:
                 result = self._av.get_float(symbol)
                 if result:
@@ -1810,7 +1825,7 @@ class StockEvaluator:
         return 0.0
 
     @staticmethod
-    def _daily_pct(df_daily: Optional[pd.DataFrame]) -> float:
+    def _daily_pct(df_daily: Optional[pd.DataFrame]) -> Optional[float]:
         """Daily base risk (%) over recent bars.
 
         Uses up to 20 completed daily bars before today.  The base risk starts with
@@ -1818,9 +1833,15 @@ class StockEvaluator:
         clearly trending down and closing near its lows.  Lower remains better
         for the LINEAR_MIN scorer, but a controlled selloff no longer looks
         like a tight consolidation just because the high/low range compressed.
+
+        Returns None when the daily history is missing or unusable.  0.0 is a
+        real measurement (a perfectly flat base, LINEAR_MIN quality 1.0), so
+        it must not double as "no data": None leaves ``daily_trend``
+        unevaluated, and the group scores it neutral (0.5) like a missing
+        float or RVOL.
         """
         if df_daily is None or len(df_daily) < 2:
-            return 0.0
+            return None
         try:
             if "ts" in df_daily.columns:
                 daily_ts = pd.to_datetime(df_daily["ts"], errors="coerce", utc=True)
@@ -1829,13 +1850,13 @@ class StockEvaluator:
             else:
                 prior = df_daily.iloc[:-1].iloc[-20:]
             if prior.empty:
-                return 0.0
+                return None
 
             closes = pd.to_numeric(prior["close"], errors="coerce").dropna()
             highs = pd.to_numeric(prior["high"], errors="coerce").dropna()
             lows = pd.to_numeric(prior["low"], errors="coerce").dropna()
             if closes.empty or highs.empty or lows.empty:
-                return 0.0
+                return None
 
             max_high = float(highs.max())
             min_low = float(lows.min())
@@ -1843,7 +1864,7 @@ class StockEvaluator:
             start_close = float(closes.iloc[0])
             end_close = float(closes.iloc[-1])
             if avg_close <= 0 or min_low <= 0 or start_close <= 0 or max_high <= 0:
-                return 0.0
+                return None
 
             range_pct = (max_high - min_low) / avg_close * 100.0
             window_return_pct = (end_close - start_close) / start_close * 100.0
@@ -1863,7 +1884,7 @@ class StockEvaluator:
 
             return range_pct + selloff_penalty
         except Exception:
-            return 0.0
+            return None
 
     @staticmethod
     def _above_200(price: float, df_daily: Optional[pd.DataFrame]) -> float:
