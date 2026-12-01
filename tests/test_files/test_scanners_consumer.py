@@ -133,7 +133,7 @@ def test_scanner_consumer_retries_soft_pipeline_result_failure() -> None:
     pending_news = {sym: [_headline(sym)]}
 
     _, t, queued, pipeline_done = _start_consumer_once(
-        source="momo",
+        source="finnhub",
         sym=sym,
         pipeline_result=PipelineResult(
             entry=object(),

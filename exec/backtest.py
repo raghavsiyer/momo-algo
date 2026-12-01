@@ -1075,7 +1075,7 @@ class BacktestRunner:
 		# For today's replay, keep the daily snapshot synchronized with the
 		# live cache so late same-day re-evaluations are not missed.
 		# Merge live cache entries INTO the existing snapshot so that manually
-		# injected tickers (--add / --momo-gainers) are preserved.
+		# injected tickers (--add) are preserved.
 		if day == MarketClock.now_et().date() and self._cache_path.exists():
 			try:
 				existing_snap = TickerCache.load_snapshot(day) or {}
@@ -3177,8 +3177,8 @@ class BacktestRunner:
 		Pipeline already filled the entry with *today's* news (because
 		the live cascade doesn't know about historical dates).  Only AV
 		and Finnhub accept arbitrary date windows, so we re-query those
-		two and refit the catalyst variable.  Momo (live feed) and Brave
-		(realtime web search) are skipped because they cannot return
+		two and refit the catalyst variable.  Brave (realtime web
+		search) is skipped because it cannot return
 		date-bounded historical results.
 		"""
 		from config import (
@@ -3514,17 +3514,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 		help="Time (HH:MM) stamped as first_seen for --add tickers (default: premarket window start).",
 	)
 	p.add_argument(
-		"--momo-gainers",
-		action="store_true",
-		help="Fetch top gainers from Momo AI and inject any that aren't already in the day's snapshot.",
-	)
-	p.add_argument(
 		"--no-api",
 		action="store_true",
 		help=(
 			"Backtest purely from cached data: no provider fetches (ticks, "
 			"candles) and no live-stream connection. Cannot be combined with "
-			"--add/--momo-gainers, which need live APIs."
+			"--add, which needs live APIs."
 		),
 	)
 	p.add_argument(
@@ -3610,8 +3605,8 @@ def main() -> None:
 		config.SIM_EXIT_REGIME = args.exit_regime
 		logger.info(f"[backtest] Exit regime override: {args.exit_regime}")
 
-	if args.no_api and (args.add or args.momo_gainers):
-		parser.error("--no-api cannot be combined with --add/--momo-gainers (both evaluate via live APIs)")
+	if args.no_api and args.add:
+		parser.error("--no-api cannot be combined with --add (it evaluates via live APIs)")
 	if args.no_api:
 		logger.info("[backtest] --no-api: cached data only — no provider fetches, no stream connection")
 
@@ -3647,48 +3642,6 @@ def main() -> None:
 		for d in target_days:
 			added = runner.add_tickers_to_day(symbols, d, at_et=at_et)
 			logger.info("[backtest] add: %s → %d tickers cached", d.isoformat(), len(added))
-
-	# --- Momo top-gainers injection (--momo-gainers) ---------------------
-	if args.momo_gainers:
-		from market_data.momo_client import MomoClient
-
-		at_et_momo: Optional[dtime] = None
-		if args.add_at:
-			try:
-				hh, mm = args.add_at.split(":")
-				at_et_momo = dtime(int(hh), int(mm))
-			except Exception:
-				pass  # already validated above if --add was also used
-
-		momo = MomoClient()
-		gainers = momo.get_top_gainers()
-		gainer_symbols = [g.symbol for g in gainers if g.symbol]
-		logger.info("[backtest] momo-gainers: fetched %d top gainers", len(gainer_symbols))
-
-		target_days_momo: list[date] = []
-		if day is not None:
-			target_days_momo = [day]
-		elif start is not None and end is not None:
-			cur = start
-			while cur <= end:
-				target_days_momo.append(cur)
-				cur += timedelta(days=1)
-		else:
-			parser.error("--momo-gainers requires a day or range")
-
-		for d in target_days_momo:
-			existing = TickerCache.load_snapshot(d) or {}
-			existing_syms = {s.upper() for s in existing}
-			new_syms = [s for s in gainer_symbols if s.upper() not in existing_syms]
-			if not new_syms:
-				logger.info("[backtest] momo-gainers: all gainers already in %s snapshot", d.isoformat())
-				continue
-			logger.info(
-				"[backtest] momo-gainers: injecting %d new tickers for %s (skipped %d existing)",
-				len(new_syms), d.isoformat(), len(gainer_symbols) - len(new_syms),
-			)
-			added = runner.add_tickers_to_day(new_syms, d, at_et=at_et_momo)
-			logger.info("[backtest] momo-gainers: %s → %d tickers cached", d.isoformat(), len(added))
 
 	if day is not None:
 		results = runner.run_day(day, symbols=ticker_filter)

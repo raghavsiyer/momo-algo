@@ -498,9 +498,9 @@ class IBKRHistoricalClient:
     def __init__(self) -> None:
         self._disabled = not IBKR_ENABLED
         # Most recent top-gainers snapshot, published for read-only consumers
-        # (the live `top` display).  Mirrors ``MomoClient.latest_momos``: the
-        # scan itself stays a one-shot, this is just the last result kept
-        # around so a reader never has to issue its own scan.
+        # (the live `top` display): the scan itself stays a one-shot, this is
+        # just the last result kept around so a reader never has to issue its
+        # own scan.
         self.latest_scan: list[ScannerRow] = []
         self.latest_scan_ts: float = 0.0  # time.monotonic() of that scan; 0 = never scanned
 

@@ -32,15 +32,13 @@ make bunbot
 
 ### Discovery: How tickers get found
 
-Three background scanner threads run continuously, looking for candidates:
+Two background scanner threads run continuously, looking for candidates:
 
-1. **Momo scanner** — polls a momentum screener (Black Box Stocks) at configurable intervals. To avoid chasing noise, a ticker must appear in **two consecutive polls within 10 seconds** before it gets queued for evaluation. The very first poll after startup seeds the "already seen" set silently so we don't flood the pipeline with stale hits.
+1. **YouTube scanner** — polls a designated YouTube live chat stream, looking for ticker mentions and news headlines from a specific author. Headlines get scored through a local FinBERT model for sentiment, and anything below a noise threshold is discarded.
 
-2. **YouTube scanner** — polls a designated YouTube live chat stream, looking for ticker mentions and news headlines from a specific author. Headlines get scored through a local FinBERT model for sentiment, and anything below a noise threshold is discarded.
+2. **IBKR scanner** — runs a one-shot `TOP_PERC_GAIN` market scan each interval, with price/volume/%-change floors pushed server-side. Because IBKR returns the same ranked list every poll, only a symbol **entering** the list is an event; a name that drops off and stays off for 15 minutes counts as new again if it returns. No two-hit confirmation is needed here — a seat in the ranked top 25 is itself the confirmation. The scan floors sit at **half** the pipeline's criteria levels (5% change, 50k volume), so a name is discovered while it's still building and re-queued once it clears the real gate.
 
-3. **IBKR scanner** — runs a one-shot `TOP_PERC_GAIN` market scan each interval, with price/volume/%-change floors pushed server-side. Because IBKR returns the same ranked list every poll, only a symbol **entering** the list is an event; a name that drops off and stays off for 15 minutes counts as new again if it returns. No two-hit confirmation is needed here — a seat in the ranked top 25 is itself the confirmation. The scan floors sit at **half** the pipeline's criteria levels (5% change, 50k volume), so a name is discovered while it's still building and re-queued once it clears the real gate.
-
-All three scanners push tickers into a shared queue. A **consumer thread** picks them off, checks the cache first (so we don't re-evaluate something we already have), and runs the full pipeline on cache misses. A `queued` set guarded by a lock keeps two scanners surfacing the same name from queueing it twice. If the YouTube scanner found a news headline along with the ticker, it gets injected into the evaluation.
+Both scanners push tickers into a shared queue. A **consumer thread** picks them off, checks the cache first (so we don't re-evaluate something we already have), and runs the full pipeline on cache misses. A `queued` set guarded by a lock keeps both scanners surfacing the same name from queueing it twice. On a restart mid-session, the names this session already evaluated are queued again. If the YouTube scanner found a news headline along with the ticker, it gets injected into the evaluation.
 
 ### Evaluation (once a ticker is found):
 
@@ -69,10 +67,10 @@ Low volume or RVOL should lower thesis quality or block readiness criteria, not 
 **Deep enrichment fan-out** (4-6 API calls, parallel)
 
 If the quote prefilter passes, we fan out in parallel to gather everything needed for the stock thesis/static score:
-- **Float** — tries via Alpha Vantage first, falls back to Momo livequote scraping. Must be ≤ 50M shares (the float gate). This is a hard stop — if float is too high, the stock doesn't fit the low-float momentum thesis.
+- **Float** — stockanalysis.com through Firecrawl, from the cache shared with ScalpFeed; Alpha Vantage and FMP as fallbacks. Must be ≤ 50M shares (the float gate). This is a hard stop — if float is too high, the stock doesn't fit the low-float momentum thesis.
 - **Company profile** — sector, industry, IPO date (via Finnhub/FMP)
-- **Splits** — checks for recent reverse splits (via AV), which changes how we interpret the move
-- **News** — this is a cascade: YouTube headlines → Momo → Finnhub → Alpha Vantage (→ Brave web search, off by default). Each source is tried in order and we stop as soon as we find news published during the current trading session. All headlines are FinBERT-scored for sentiment.
+- **Splits** — checks for recent reverse splits (from the whole-market list shared with ScalpFeed, from Massive), which changes how we interpret the move
+- **News** — this is a cascade: YouTube headlines → Finnhub → Alpha Vantage (→ Brave web search, off by default). Each source is tried in order and we stop as soon as we find news published during the current trading session. All headlines are FinBERT-scored for sentiment.
 
 Once the float gate passes, candle data starts streaming immediately (even before the rest of Stage 2 finishes) so we're not waiting.
 
@@ -238,9 +236,8 @@ Every external data provider has an on/off feature flag in `config.py`. When a p
 | Brave Search | `BRAVE_ENABLED` | Web search fallback for news when other sources come up empty (**off by default** — general web search returns foreign-language/off-ticker results that FinBERT then scores) |
 | FinBERT | `FINBERT_ENABLED` | Local transformer model for headline sentiment classification |
 | YouTube | `SCANNER_YT_ENABLED` | Live chat polling for the YouTube scanner |
-| Momo | `SCANNER_MOMO_ENABLED` | Momentum screener polling + float via livequote scraping |
 | IBKR | `IBKR_ENABLED` | Quotes, historical candles and ticks, real-time T&S, and L2 depth-of-book (order-flow imbalance). Takes over from Tradier as the historical/streaming provider when enabled |
-| IBKR scanner | `SCANNER_IBKR_ENABLED` | Native market scanner (`TOP_PERC_GAIN`) as a third ticker-discovery feed. Only effective when `IBKR_ENABLED` is also on |
+| IBKR scanner | `SCANNER_IBKR_ENABLED` | Native market scanner (`TOP_PERC_GAIN`) as a ticker-discovery feed. Only effective when `IBKR_ENABLED` is also on |
 
 All API keys are loaded from `.env` via `python-dotenv` and validated with a regex check before marking a provider as active. Keys are never hardcoded.
 
@@ -268,15 +265,6 @@ GENERAL
   weights group       Same breakdown but grouped by scoring group
   help                Full command reference
   q / quit / exit     Shutdown everything cleanly
-
-MOMO SCANNER
-  momo stop           Pause momo polling + disable float/news data
-  momo go / start     Resume
-  momo poll           Force an immediate poll cycle
-  momo fast           Set poll interval to 2s
-  momo def            Set poll interval to 5s (default)
-  momo slow           Set poll interval to 15s
-  momo interval <s>   Set a custom interval in seconds
 
 IBKR SCANNER
   top                 Toggle a live view of the ranked top-gainers list
@@ -332,7 +320,7 @@ All tuneable parameters live in `config.py`. The major sections:
 |---|---|
 | `main.py` | REPL loop, scanner thread orchestration, command dispatch |
 | `pipeline.py` | `run_pipeline()` — the full evaluation flow from Stage 1 through display + scorer start |
-| `scanners.py` | Background scanner threads: momo poller, YouTube chat poller, IBKR market scanner, shared consumer |
+| `scanners.py` | Background scanner threads: YouTube chat poller, IBKR market scanner, the `top` view's live rows, shared consumer |
 | `config.py` | Every constant, threshold, feature flag, and API key reference in one place |
 | `cache.py` | JSON-backed ticker cache with TTL expiration |
 | `display.py` | Terminal output formatting (stock summaries, watchlist table, scanner hit banners) |
@@ -351,7 +339,7 @@ All tuneable parameters live in `config.py`. The major sections:
 | `tests/visuals/server.py` | Stdlib HTTP server: static frontend, chart/ticker/meta APIs, replay build + streaming endpoints |
 | `tests/visuals/export.py` | Self-contained static HTML export (`--save`) — bundles the ES modules + vendored charts lib |
 | `tests/visuals/static/` | The web frontend: vanilla ES modules, vendored Lightweight Charts, no build step |
-| `market_data/*.py` | One client per data provider: Tradier REST/stream, AV, Finnhub, FMP, Brave, FinBERT, YouTube, Momo, IBKR stubs |
+| `market_data/*.py` | One client per data provider: Tradier REST/stream, AV, Finnhub, FMP, Brave, FinBERT, YouTube, IBKR, tastytrade, Firecrawl float, shared split/offering lists |
 | `market_data/provider.py` | Factory functions that return the correct client based on feature flags |
 
 ---

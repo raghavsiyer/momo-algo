@@ -450,7 +450,7 @@ def run_pipeline(
     evaluator._stage1_ms = (_time.perf_counter() - _t_s1) * 1000
     if not s1.passed:
         # "symbol not found" is irrecoverable — bail even under force=True,
-        # otherwise the parallel candle/Momo fetches all hammer a bogus
+        # otherwise the parallel candle and news fetches all hammer a bogus
         # symbol (timesales 400, history 10s timeout, livequote 400) before
         # we finally report ✗.
         #

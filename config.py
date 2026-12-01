@@ -305,7 +305,6 @@ FINBERT_ENABLED:        bool = os.getenv("FINBERT_ENABLED", "true").lower() == "
 BRAVE_ENABLED:          bool = os.getenv("BRAVE_ENABLED", "false").lower() == "true"
 
 # Scanner enable/disable ("false" = disabled)
-SCANNER_MOMO_ENABLED:    bool = os.getenv("SCANNER_MOMO_ENABLED", "true").lower() == "true"
 SCANNER_YT_ENABLED:      bool = os.getenv("SCANNER_YT_ENABLED", "true").lower() == "true"
 # IBKR market-scanner feed — effective only when IBKR_ENABLED is also true
 SCANNER_IBKR_ENABLED:    bool = os.getenv("SCANNER_IBKR_ENABLED", "true").lower() == "true"
@@ -1573,14 +1572,6 @@ LIVE_CANDLE_MAX_BARS:    int = 50   # tradier_stream.py build_live_candle_buffer
 # =============================================================================
 # SCANNERS — BACKGROUND INPUT STREAMS
 # =============================================================================
-
-# Momoscreener scanner
-SCANNER_MOMO_INTERVAL: int      = 10   # seconds between polls (default = def)
-SCANNER_MOMO_INTERVAL_FAST: int = 2    # momo fast
-SCANNER_MOMO_INTERVAL_DEF: int  = 5   # momo def
-SCANNER_MOMO_INTERVAL_SLOW: int = 15   # momo slow
-SCANNER_MOMO_MIN_CHG:  int   = 3    # minimum % change for momentum scanner
-SCANNER_MOMO_HITS_PER_OUTPUT: int = 2  # new snapshots required per hit-summary print
 
 # IBKR top-gainers scanner (ib.reqScannerData — one-shot subscription per poll).
 # Each poll re-runs the scan server-side, so fast polling returns fresher

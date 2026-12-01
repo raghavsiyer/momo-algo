@@ -1,11 +1,10 @@
 """
 scanners.py  —  Background scanner threads for automatic ticker discovery.
 
-Three scanner input streams run in parallel during market hours:
-  1. Momo scanner  — polls momoscreener.com for 5-min momentum gainers
-  2. YouTube scanner — polls a YouTube live chat for ticker mentions and
+Two scanner input streams run in parallel during market hours:
+  1. YouTube scanner — polls a YouTube live chat for ticker mentions and
      structured news headlines from trusted authors
-  3. IBKR scanner — polls IBKR's native market scanner for top percent
+  2. IBKR scanner — polls IBKR's native market scanner for top percent
      gainers and queues names as they enter the ranked list
 
 A shared consumer thread dequeues symbols and runs them through the
@@ -28,7 +27,6 @@ if TYPE_CHECKING:
     from market_data.tradier_rest import HistoricalClient
 
 from strategy.evaluator import StockEvaluator
-from market_data.momo_client import MomoClient
 from market_data.youtube_client import (
     YouTubeLiveChatClient, ChatNewsHeadline, extract_ticker_from_text,
 )
@@ -42,7 +40,6 @@ from display import _print_scanner_hit, _time_ago, safe_print
 from technical_analysis.patterns import latest_extended_session_start
 from config import (
     _dim, _c, _b, _g, _r,
-    SCANNER_MOMO_MIN_CHG, SCANNER_MOMO_HITS_PER_OUTPUT,
     SCANNER_IBKR_SCAN_CODE_PIN, SCANNER_IBKR_ROWS, SCANNER_IBKR_REAPPEAR_SECS,
     SCANNER_IBKR_DROP_SECS, scanner_ibkr_scan_spec,
     SCANNER_YT_INTERVAL,
@@ -101,15 +98,6 @@ def _load_cached_seed_market_data(sym: str):
     )
 
 
-def _dedup_momos(stocks: list) -> list:
-    """Return *stocks* with only the first entry per symbol kept."""
-    seen: set[str] = set()
-    out: list = []
-    for s in stocks:
-        if s.symbol not in seen:
-            seen.add(s.symbol)
-            out.append(s)
-    return out
 _SOFT_FAIL_RE = re.compile(r"^rvol_1day")
 
 
@@ -133,151 +121,6 @@ def _failures_are_soft(reasons: list[str] | tuple[str, ...] | None) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Momo scanner
-# ---------------------------------------------------------------------------
-
-def _momo_scanner(
-    ticker_q: queue.Queue,
-    stop_event: threading.Event,
-    evaluator: StockEvaluator,
-    cache: TickerCache,
-    queued: set[str],
-    client: MomoClient,
-    paused: threading.Event,
-    interval: list[int],
-    ready: threading.Event,
-    force_poll: threading.Event,
-    pipeline_done: set,
-    scanner_lock: threading.Lock,
-    muted_tickers: set[str] | None = None,
-    scorers: dict | None = None,
-) -> None:
-    """REST-polling momo scanner — polls the 5-min momentum endpoint every
-    *interval[0]* seconds and queues symbols that are genuinely new.
-
-    Novelty is tracked per server-assigned ``updated_at`` timestamp — each
-    unique snapshot is a distinct momentum event. Every 2 new snapshots for
-    a symbol produces 1 hit-summary print, so 6 raw hits → 3 outputs.
-    Unevaluated tickers require 2 hits within *_CONFIRM_WINDOW* seconds
-    before being queued for the pipeline.
-    """
-    logger.info("[scanner:momo] Started  %s",
-                _dim(f"(polling, interval={interval[0]}s, min_chg={SCANNER_MOMO_MIN_CHG}%%)"))
-    ready.set()
-    seen_ts: dict[str, set] = {}     # sym → set of updated_at timestamps already processed
-    new_hit_counts: dict[str, int] = {}  # sym → count of unseen hits accumulated
-    first_seen: dict[str, float] = {}    # sym → monotonic time of first unconfirmed hit
-    _CONFIRM_WINDOW = 10.0               # seconds — must get 2nd hit within this window to queue
-    first_poll = True                    # first poll seeds seen_ts silently — no output
-    while not stop_event.is_set():
-        if paused.is_set():
-            stop_event.wait(interval[0])
-            continue
-        try:
-            raw_stocks = client.get_momos_raw(min_change_pct=SCANNER_MOMO_MIN_CHG)
-
-            # Staleness guard: if the freshest updated_at in the batch
-            # is from before today's premarket open, the screener is
-            # serving stale data (e.g. yesterday's top gainers). Skip.
-            if raw_stocks:
-                _freshest = max(
-                    (s.updated_at for s in raw_stocks if s.updated_at),
-                    default=None,
-                )
-                if _freshest is not None:
-                    _today_et = MarketClock.now_et().date()
-                    _session_start = datetime(
-                        _today_et.year, _today_et.month, _today_et.day,
-                        MarketClock.EXT_OPEN.hour, MarketClock.EXT_OPEN.minute,
-                        tzinfo=MarketClock.ET,
-                    )
-                    if _freshest < _session_start:
-                        logger.debug(
-                            "[scanner:momo] Stale data — freshest updated_at %s < session start %s, skipping",
-                            _freshest, _session_start,
-                        )
-                        stop_event.wait(interval[0])
-                        continue
-
-            was_first_poll = first_poll
-            if first_poll:
-                # Seed seen_ts with all current snapshots so the backlog is ignored
-                for s in raw_stocks:
-                    sym = s.symbol.upper()
-                    if s.updated_at:
-                        seen_ts.setdefault(sym, set()).add(s.updated_at)
-                first_poll = False
-            # Update latest_momos cache (deduplicated, most recent per symbol)
-            client.latest_momos = _dedup_momos(raw_stocks)
-            if was_first_poll:
-                continue
-
-            now = _time.monotonic()
-
-            # Count genuinely new snapshots per symbol (keyed by updated_at)
-            new_counts: dict[str, int] = {}
-            sym_map: dict[str, object] = {}
-            for s in raw_stocks:
-                sym = s.symbol.upper()
-                if validate_ticker(sym) is None:
-                    continue
-                if s.change_pct < SCANNER_MOMO_MIN_CHG and s.change_5m < SCANNER_MOMO_MIN_CHG:
-                    continue
-                ts_key = s.updated_at  # server-assigned timestamp — unique per snapshot
-                if ts_key not in seen_ts.get(sym, set()):
-                    seen_ts.setdefault(sym, set()).add(ts_key)
-                    new_counts[sym] = new_counts.get(sym, 0) + 1
-                    sym_map[sym] = s  # keep most recent for price/change display
-
-            for sym, n_new in new_counts.items():
-                s = sym_map[sym]
-                emit_hit = not (muted_tickers and sym in muted_tickers) and sym not in evaluator.watchlist_symbols
-
-                # --- Unified confirmation window for ALL tickers ---
-                # Accumulate hits; only act when 2+ arrive within _CONFIRM_WINDOW.
-                total = new_hit_counts.get(sym, 0) + n_new
-                new_hit_counts[sym] = total
-                if sym not in first_seen:
-                    first_seen[sym] = now
-                    continue
-                if now - first_seen[sym] > _CONFIRM_WINDOW:
-                    # Window expired — reset with current batch
-                    first_seen[sym] = now
-                    new_hit_counts[sym] = n_new
-                    continue
-                if total < 2:
-                    continue
-                # Confirmed: 2+ hits within window — reset counters
-                first_seen.pop(sym)
-                new_hit_counts.pop(sym, None)
-
-                # Print hit for any confirmed ticker
-                if emit_hit:
-                    _print_scanner_hit(sym, cache, source="momo", price=s.last_price, change_pct=s.change_pct)
-
-                # Queue for pipeline if not already known / not actively scored.
-                # Check + mark under ONE lock so two poll iterations can't
-                # both see "unknown" and double-queue the same symbol.
-                with scanner_lock:
-                    _has_active_scorer = scorers is not None and sym in scorers
-                    _is_known = sym in queued or (cache.has(sym) and _has_active_scorer)
-                    if not _is_known:
-                        queued.add(sym)
-                if not _is_known:
-                    ticker_q.put(("momo", sym))
-                    logger.debug("[scanner:momo] Queued %s  %s",
-                                sym, _dim(f"({s.change_pct:.1f}% chg, {total} hits)"))
-        except Exception as exc:
-            logger.warning("[scanner:momo] Poll error: %s", exc)
-        force_poll.wait(interval[0])
-        if force_poll.is_set():
-            force_poll.clear()
-        if stop_event.is_set():
-            break
-    logger.info("[scanner:momo] Stopped")
-
-
-# ---------------------------------------------------------------------------
 # IBKR scanner
 # ---------------------------------------------------------------------------
 
@@ -288,10 +131,8 @@ class _ScanNoveltyTracker:
     worth acting on is a symbol *entering* the list — not its continued
     presence. A symbol that drops off and stays off for *reappear_secs* is
     forgotten, so a second run at the top later in the session re-emits.
-
-    Unlike the momo scanner there is no 2-hit confirmation window: momo
-    serves noisy singleton snapshots, whereas a seat in IBKR's ranked
-    top-N is itself the confirmation.
+    There is no 2-hit confirmation window: a seat in IBKR's ranked top-N
+    is itself the confirmation.
     """
 
     def __init__(
@@ -308,7 +149,7 @@ class _ScanNoveltyTracker:
 
         *symbols* is expected in rank order and the result preserves it.
         The first poll seeds silently — the standing list at startup is a
-        backlog, not a set of events (mirrors the momo scanner's seed poll).
+        backlog, not a set of events.
         """
         for sym, last in list(self._last_seen.items()):
             if now - last > self.reappear_secs:
@@ -324,7 +165,7 @@ class _ScanNoveltyTracker:
         """Symbols in *watched* absent from the list for ``drop_secs``.
 
         A name the tracker has never seen is not a drop — it may have been
-        discovered by the momo or YouTube scanner and never have held a seat
+        discovered by the YouTube scanner and never have held a seat
         in IBKR's ranked list at all. Only a symbol this tracker actually
         saw, and has now stopped seeing, counts.
         """
@@ -443,8 +284,8 @@ def _ibkr_scanner(
                         _print_scanner_hit(sym, cache, source="ibkr")
 
                     # Queue for pipeline if not already known / not actively
-                    # scored. Check + mark under ONE lock so a concurrent momo
-                    # hit can't double-queue the same symbol.
+                    # scored. Check + mark under ONE lock so a concurrent
+                    # YouTube hit can't double-queue the same symbol.
                     with scanner_lock:
                         _has_active_scorer = scorers is not None and sym in scorers
                         _is_known = sym in queued or (cache.has(sym) and _has_active_scorer)
@@ -1068,7 +909,6 @@ def _scanner_consumer(
     cache: TickerCache,
     queued: set[str],
     ready: threading.Event | None = None,
-    pending_momo_hits: dict | None = None,  # deprecated — kept for API compat
     pipeline_done: set | None = None,
     scanner_lock: threading.Lock | None = None,
     news_refreshed: set | None = None,
@@ -1191,7 +1031,7 @@ def _scanner_consumer(
 
             # Scanner re-hit: re-run pipeline with fresh quote/news but cached
             # float. Only if not already being actively watched (scorer running).
-            if source in ("momo", "ibkr") and sym not in scorers:
+            if source == "ibkr" and sym not in scorers:
                 _cached = cache.get(sym)
                 if _cached:
                     _old_entry, _ = _cached

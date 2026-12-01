@@ -38,8 +38,6 @@ from config import (
     BRAVE_SEARCH_API_KEY, BRAVE_ENABLED,
     BOT_NAME, BOT_SUBTITLE,
     _g, _y, _r, _c, _dim, _b,
-    SCANNER_MOMO_ENABLED, SCANNER_MOMO_INTERVAL,
-    SCANNER_MOMO_INTERVAL_FAST, SCANNER_MOMO_INTERVAL_DEF, SCANNER_MOMO_INTERVAL_SLOW,
     SCANNER_IBKR_ENABLED, SCANNER_IBKR_INTERVAL,
     SCANNER_IBKR_INTERVAL_FAST, SCANNER_IBKR_INTERVAL_DEF, SCANNER_IBKR_INTERVAL_SLOW,
     SCANNER_IBKR_DROP_SECS,
@@ -59,7 +57,6 @@ from market_data.provider import (
     get_historical_client, get_shared_stream, shutdown_market_data, stream_enabled,
 )
 from market_data.tradier_stream import wake_shared_stream
-from market_data.momo_client import MomoClient
 from market_data.finnhub_client import FinnhubNewsArticle
 from market_data.youtube_client import YouTubeLiveChatClient
 from market_data.modernbert_client import ModernBERTNewsClassifier
@@ -78,7 +75,7 @@ from pipeline import (
     _refresh_cached_stage1_snapshot,
 )
 from display import _print_stock_summary, print_watchlist, watch_status_line, format_live_weights, format_levels, format_top_gainers, format_tape, format_order_book, set_app, print_levels, print_live_detail
-from scanners import _momo_scanner, _ibkr_scanner, _top_list_sync, _youtube_scanner, _scanner_consumer, _inject_yt_news, _is_soft_failure, _failures_are_soft, RateLimitedSymbolResolver
+from scanners import _ibkr_scanner, _top_list_sync, _youtube_scanner, _scanner_consumer, _inject_yt_news, _is_soft_failure, _failures_are_soft, RateLimitedSymbolResolver
 
 import queue
 
@@ -834,17 +831,12 @@ def main() -> None:
     cache = TickerCache()
     queued: set[str] = set()  # tickers already in the queue (prevents duplicates)
     rejected: set[str] = set()  # tickers hard-rejected by Stage 1 (manual REPL only)
-    pending_momo_hits: dict[str, tuple[float, float]] = {}  # deprecated — kept for consumer API compat
     pipeline_done: set[str] = set()  # symbols whose pipeline has finished (pass or hard-fail)
     scanner_lock = threading.Lock()  # protects queued, pipeline_done
     scanner_threads: list[threading.Thread] = []
     muted_tickers: set[str] = set()  # tickers whose scanner output is suppressed
 
-    momo_client: Optional[MomoClient] = None
-    momo_paused = threading.Event()     # set = scanner paused
-    momo_force_poll = threading.Event()  # set = wake scanner immediately
     _state = _load_state()
-    momo_interval: list[int] = [_state.get("momo_interval", SCANNER_MOMO_INTERVAL)]  # mutable so fast/def/slow can change it live
     scanner_ready_events: list[threading.Event] = []
     ibkr_client = None
     ibkr_paused = threading.Event()      # set = scanner paused
@@ -868,7 +860,7 @@ def main() -> None:
         t = threading.Thread(
             target=_scanner_consumer,
             args=(ticker_q, scanner_stop, evaluator, tradier, scorers, cache,
-                  queued, _consumer_ready, pending_momo_hits, pipeline_done, scanner_lock, news_refreshed, muted_tickers, faded, _invalidate_toolbar),
+                  queued, _consumer_ready, pipeline_done, scanner_lock, news_refreshed, muted_tickers, faded, _invalidate_toolbar),
             daemon=True, name="scanner-consumer",
         )
         t.start()
@@ -937,19 +929,7 @@ def main() -> None:
         *scanner_ready_events* so the synchronous path can wait for the
         startup log lines before the banner prints.
         """
-        nonlocal momo_client, ibkr_client
-        if SCANNER_MOMO_ENABLED:
-            momo_client = MomoClient()
-            _momo_ready = threading.Event()
-            scanner_ready_events.append(_momo_ready)
-            t = threading.Thread(
-                target=_momo_scanner,
-                args=(ticker_q, scanner_stop, evaluator, cache, queued, momo_client, momo_paused, momo_interval, _momo_ready, momo_force_poll, pipeline_done, scanner_lock, muted_tickers, scorers),
-                daemon=True, name="scanner-momo",
-            )
-            t.start()
-            scanner_threads.append(t)
-
+        nonlocal ibkr_client
         if SCANNER_IBKR_ENABLED and IBKR_ENABLED:
             # Dedicated client, not get_historical_client() — that singleton can
             # hand back the Tradier client, which has no scanner API.
@@ -1050,11 +1030,6 @@ def main() -> None:
     # ---- scanners row ----
     scan_parts: list[str] = []
     scan_parts_plain: list[str] = []
-    if SCANNER_MOMO_ENABLED:
-        ok = momo_client is not None
-        plain = f"momo {'✓' if ok else '✗'}"
-        scan_parts.append(_g(plain) if ok else _r(plain))
-        scan_parts_plain.append(plain)
     if SCANNER_IBKR_ENABLED and IBKR_ENABLED:
         ok = ibkr_client is not None
         plain = f"ibkr {'✓' if ok else '✗'}"
@@ -1134,17 +1109,16 @@ def main() -> None:
     print()
 
     # ------------------------------------------------------------------
-    # Seed top gainers into the pipeline on startup
+    # Seed this session's evaluated names into the pipeline on startup
     # ------------------------------------------------------------------
     if MarketClock.scanners_active():
-        _seed_client = momo_client or MomoClient()
         # Ensure a consumer thread is running to process the seeded tickers
         if not scanner_threads:
             _consumer_ready = threading.Event()
             t = threading.Thread(
                 target=_scanner_consumer,
                 args=(ticker_q, scanner_stop, evaluator, tradier, scorers, cache,
-                      queued, _consumer_ready, pending_momo_hits, pipeline_done, scanner_lock, news_refreshed, muted_tickers, faded, _invalidate_toolbar),
+                      queued, _consumer_ready, pipeline_done, scanner_lock, news_refreshed, muted_tickers, faded, _invalidate_toolbar),
                 daemon=True, name="scanner-consumer",
             )
             t.start()
@@ -1185,90 +1159,14 @@ def main() -> None:
                 _seeded_recent += 1
             return _seeded_recent
 
+        # A restart mid-session picks up where it left off: the names this
+        # session already evaluated go back through the pipeline.
         try:
-            _gainers = _seed_client.get_top_gainers()[:10]
-            _stale_gainers = False
-            # Staleness guard: skip if the freshest timestamp is from
-            # before today's premarket open (screener serving old data).
-            if _gainers:
-                from datetime import datetime as _dt_cls
-                _freshest_ts = max(
-                    (s.updated_at for s in _gainers if s.updated_at),
-                    default=None,
-                )
-                _today_date = MarketClock.now_et().date()
-                _session_start = _dt_cls(
-                    _today_date.year, _today_date.month, _today_date.day,
-                    MarketClock.EXT_OPEN.hour, MarketClock.EXT_OPEN.minute,
-                    tzinfo=MarketClock.ET,
-                )
-                if _freshest_ts is not None and _freshest_ts < _session_start:
-                    logger.info(
-                        "[startup] Skipping stale top gainers (freshest %s < session %s)",
-                        _freshest_ts, _session_start,
-                    )
-                    _stale_gainers = True
-                    _gainers = []
-            _seeded = 0
-            for _stock in _gainers:
-                _sym = _stock.symbol.upper()
-                if validate_ticker(_sym) is None:
-                    continue
-                if _sym in queued:
-                    continue
-                with scanner_lock:
-                    queued.add(_sym)
-                ticker_q.put(("seed", _sym))
-                _seeded += 1
-            if _seeded:
-                logger.info("[startup] Seeded %d top gainers into pipeline", _seeded)
-            if _stale_gainers:
-                _seeded_recent = _seed_recent_cached_symbols()
-                if _seeded_recent:
-                    logger.info("[startup] Seeded %d cache symbols from current session", _seeded_recent)
+            _seeded_recent = _seed_recent_cached_symbols()
+            if _seeded_recent:
+                logger.info("[startup] Seeded %d cache symbols from current session", _seeded_recent)
         except Exception as exc:
-            logger.warning("[startup] Failed to seed top gainers: %s", exc)
-
-        # Also seed latest momentum screener hits (5-min movers, 2+ hits only)
-        try:
-            _momos_raw = _seed_client.get_momos_raw()
-            if _momos_raw:
-                from datetime import datetime as _dt_cls2
-                _freshest_ts_m = max(
-                    (s.updated_at for s in _momos_raw if s.updated_at),
-                    default=None,
-                )
-                _today_date_m = MarketClock.now_et().date()
-                _session_start_m = _dt_cls2(
-                    _today_date_m.year, _today_date_m.month, _today_date_m.day,
-                    MarketClock.EXT_OPEN.hour, MarketClock.EXT_OPEN.minute,
-                    tzinfo=MarketClock.ET,
-                )
-                if _freshest_ts_m is not None and _freshest_ts_m < _session_start_m:
-                    logger.info(
-                        "[startup] Skipping stale momentum hits (freshest %s < session %s)",
-                        _freshest_ts_m, _session_start_m,
-                    )
-                    _momos_raw = []
-            # Count occurrences per symbol — only seed those with 2+ hits
-            from collections import Counter as _Counter
-            _momo_counts = _Counter(s.symbol.upper() for s in _momos_raw)
-            _seeded_m = 0
-            for _sym, _count in _momo_counts.most_common(5):
-                if _count < 2:
-                    continue
-                if validate_ticker(_sym) is None:
-                    continue
-                if _sym in queued:
-                    continue
-                with scanner_lock:
-                    queued.add(_sym)
-                ticker_q.put(("seed", _sym))
-                _seeded_m += 1
-            if _seeded_m:
-                logger.info("[startup] Seeded %d momentum hits into pipeline (2+ occurrences)", _seeded_m)
-        except Exception as exc:
-            logger.warning("[startup] Failed to seed momentum hits: %s", exc)
+            logger.warning("[startup] Failed to seed cache symbols: %s", exc)
 
     def _shutdown() -> None:
         scanner_stop.set()
@@ -1834,21 +1732,6 @@ def main() -> None:
                     print(f"  {_dim('conf stop/off = bypass both | conf go/on = enforce both')}")
                     print(f"  {_dim('conf eval|live off/on = bypass/enforce one gate')}")
                 continue
-
-            if cmd.startswith("momo "):
-                _action = cmd[5:]
-                if _action in _SCANNER_ACTIONS or _action.startswith("interval "):
-                    if momo_client is None:
-                        print(f"  {_y('⚠')}  Momo scanner not enabled")
-                    else:
-                        _scanner_cmd(
-                            _action, "momo", momo_paused, momo_force_poll, momo_interval,
-                            {"fast": SCANNER_MOMO_INTERVAL_FAST, "def": SCANNER_MOMO_INTERVAL_DEF, "slow": SCANNER_MOMO_INTERVAL_SLOW},
-                            "momo_interval",
-                            on_stop=lambda: setattr(evaluator._momo, 'paused', True),
-                            on_go=lambda: setattr(evaluator._momo, 'paused', False),
-                        )
-                    continue
 
             if cmd.startswith("ibkr "):
                 _action = cmd[5:]

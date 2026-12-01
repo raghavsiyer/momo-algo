@@ -58,7 +58,7 @@ class FloatData:
     float_shares_m: float        # float_shares / 1_000_000 — convenient for scoring
     outstanding_shares: float    # total outstanding
     free_float_pct: float        # float_shares / outstanding * 100
-    source: str = ""             # provider that supplied the data ("AV", "momo", "cache", etc.)
+    source: str = ""             # provider that supplied the data ("firecrawl", "AV", "fmp", "cache", etc.)
 
 
 @dataclass

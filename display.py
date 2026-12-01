@@ -1004,7 +1004,7 @@ def watch_status_line(evaluator: StockEvaluator, faded: set[str] | None = None,
     return "  " + " │ ".join(parts)
 
 
-def _print_scanner_hit(sym: str, cache: TickerCache, source: str = "momo", price: float = 0.0, change_pct: float = 0.0, chat_msgs: list[str] | None = None) -> None:
+def _print_scanner_hit(sym: str, cache: TickerCache, source: str = "ibkr", price: float = 0.0, change_pct: float = 0.0, chat_msgs: list[str] | None = None) -> None:
     """Print a recurring-hit summary line for a scanner symbol.
 
     If *sym* is in the cache, appends float and news freshness info in the

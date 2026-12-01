@@ -81,7 +81,7 @@ class TestScanNoveltyTrackerDrops:
         assert t.dropped({"ACMR"}, now=140.0) == ["ACMR"]
 
     def test_unseen_symbol_is_never_a_drop(self):
-        """A momo/YouTube discovery never held an IBKR seat to lose."""
+        """A YouTube discovery never held an IBKR seat to lose."""
         t = scanners._ScanNoveltyTracker(900, drop_secs=30)
         t.update(["ACMR"], now=100.0, first_poll=True)
         assert t.dropped({"KIDZ"}, now=999.0) == []
@@ -342,10 +342,6 @@ class TestConsumerIBKRRehit:
         assert seen["cached_float"] == 4.25
         cache.put.assert_called_once()
         cache.flush.assert_called_once()
-
-    def test_momo_rehit_still_works(self):
-        seen, _cache = _run_consumer_rehit("momo", "ACMR", 8.5)
-        assert seen["cached_float"] == 8.5
 
 
 class TestIBKRScannerDropCallback:

@@ -595,7 +595,6 @@ class TestEvaluatorRegressions(unittest.TestCase):
 
     def test_refresh_news_updates_catalyst_without_legacy_fields(self):
         evaluator = StockEvaluator.__new__(StockEvaluator)
-        evaluator._momo = MagicMock()
         evaluator._finnhub = MagicMock()
         evaluator._brave = MagicMock()
 
@@ -608,23 +607,13 @@ class TestEvaluatorRegressions(unittest.TestCase):
             news_source="",
         )
 
-        evaluator._momo.get_news.return_value = [
-            SimpleNamespace(
-                symbol="TEST",
-                headline="Company wins major contract",
-                source="momo",
-                url="",
-                published_at=now,
-            )
-        ]
-
         evaluator._finnhub.get_profile.return_value = None
         evaluator._filter_and_score = MagicMock(return_value=(
             [
                 FinnhubNewsArticle(
                     symbol="TEST",
                     title="Company wins major contract",
-                    source="momo",
+                    source="finnhub",
                     url="",
                     published_at=now,
                     summary="",
@@ -634,11 +623,11 @@ class TestEvaluatorRegressions(unittest.TestCase):
             0.6,
         ))
 
-        with patch("strategy.evaluator.FINNHUB_ENABLED", False), patch("strategy.evaluator.BRAVE_ENABLED", False):
+        with patch("strategy.evaluator.FINNHUB_ENABLED", True), patch("strategy.evaluator.BRAVE_ENABLED", False):
             updated = evaluator.refresh_news(entry)
 
         self.assertTrue(updated)
-        self.assertEqual(entry.news_source, "momo")
+        self.assertEqual(entry.news_source, "finnhub")
         v = entry.evaluation.stock_eval.get("breaking_news")
         self.assertIsNotNone(v)
         self.assertAlmostEqual(v.value, 0.8)
@@ -648,15 +637,14 @@ class TestEvaluatorRegressions(unittest.TestCase):
         evaluator._eval_stats = {}
         evaluator.last_fail_reason = ""
 
-        evaluator._momo = MagicMock()
-        evaluator._momo.get_float.return_value = FloatData(
+        evaluator._firecrawl = MagicMock()
+        evaluator._firecrawl.get_float.return_value = FloatData(
             symbol="TEST",
             float_shares=2_000_000,
             float_shares_m=2.0,
             outstanding_shares=3_000_000,
             free_float_pct=66.7,
         )
-        evaluator._momo.get_news.return_value = []
 
         evaluator._finnhub = MagicMock()
         evaluator._finnhub.get_profile.side_effect = RuntimeError("profile down")
@@ -692,8 +680,8 @@ class TestEvaluatorRegressions(unittest.TestCase):
         evaluator._eval_stats = {}
         evaluator.last_fail_reason = ""
 
-        evaluator._momo = MagicMock()
-        evaluator._momo.get_float.return_value = FloatData(
+        evaluator._firecrawl = MagicMock()
+        evaluator._firecrawl.get_float.return_value = FloatData(
             symbol="TEST",
             float_shares=75_000_000,
             float_shares_m=75.0,
@@ -723,6 +711,29 @@ class TestEvaluatorRegressions(unittest.TestCase):
 
         self.assertIsNone(entry)
         self.assertIn("float", evaluator.last_fail_reason)
+
+
+
+class TestEvalStatsLog(unittest.TestCase):
+    """logs/eval_stats.log lost its Momo column on 2026-12-01."""
+
+    def test_a_log_in_the_old_layout_is_set_aside_not_mixed(self):
+        import os
+        import tempfile
+        import strategy.evaluator as ev
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "eval_stats.log")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("Timestamp │ Sym │ Pass │ Total │ Stg1 │ Stg2Par │ Momo\n─\nold row\n")
+            with patch.object(ev, "_STATS_DIR", tmp), patch.object(ev, "_STATS_FILE", path):
+                ev._write_stats({"timestamp": "2026-12-01 22:00:00", "symbol": "ACMR", "passed": "yes"})
+                ev._write_stats({"timestamp": "2026-12-01 22:00:05", "symbol": "IONQ", "passed": "no"})
+            lines = open(path, encoding="utf-8").read().splitlines()
+            self.assertNotIn("Momo", lines[0])
+            self.assertEqual([l.split("│")[1].strip() for l in lines[2:]], ["ACMR", "IONQ"])
+            set_aside = [n for n in os.listdir(tmp) if n.startswith("eval_stats.before-")]
+            self.assertEqual(len(set_aside), 1)
+            self.assertIn("old row", open(os.path.join(tmp, set_aside[0]), encoding="utf-8").read())
 
 
 if __name__ == "__main__":

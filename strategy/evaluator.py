@@ -58,7 +58,6 @@ from market_data.alpha_vantage_client import AlphaVantageClient
 from market_data.finnhub_client import FinnhubClient, FinnhubNewsArticle
 from market_data.finbert_client import FinBERTClient
 from market_data.brave_client import BraveNewsClient
-from market_data.momo_client import MomoClient
 from market_data.firecrawl_float import FirecrawlFloatClient
 from market_data.shared_events import FloatEvents, SharedSplits
 from config import (
@@ -529,7 +528,7 @@ _STATS_FILE = os.path.join(_STATS_DIR, "eval_stats.log")
 _STATS_FIELDS = [
     "timestamp", "symbol", "passed", "total_ms",
     "stage1_ms", "stage2_parallel_ms",
-    "news_momo_ms", "news_finnhub_ms", "news_brave_ms", "news_av_ms",
+    "news_finnhub_ms", "news_brave_ms", "news_av_ms",
     "finbert_ms", "splits_ms", "daily_candles_ms",
     "news_source", "failed_apis",
 ]
@@ -541,7 +540,6 @@ _STATS_COL_WIDTHS = {
     "total_ms":             8,
     "stage1_ms":            8,
     "stage2_parallel_ms":   8,
-    "news_momo_ms":         8,
     "news_finnhub_ms":     14,
     "news_brave_ms":        8,
     "news_av_ms":           8,
@@ -560,7 +558,6 @@ _STATS_HEADERS = {
     "total_ms":            "Total",
     "stage1_ms":           "Stg1",
     "stage2_parallel_ms":  "Stg2Par",
-    "news_momo_ms":        "Momo",
     "news_finnhub_ms":     "Finnhub(net)",
 
     "news_av_ms":          "AV News",
@@ -576,15 +573,25 @@ _STATS_HEADERS = {
 def _write_stats(row: dict) -> None:
     """Append a human-readable aligned stats row to the log."""
     os.makedirs(_STATS_DIR, exist_ok=True)
+
+    def _fmt(key: str, val: str) -> str:
+        w = _STATS_COL_WIDTHS[key]
+        return val.rjust(w) if key.endswith("_ms") else val.ljust(w)
+
+    hdr = " │ ".join(_fmt(k, _STATS_HEADERS[k]) for k in _STATS_FIELDS)
+    # A log written with other columns (the Momo one, before 2026-12-01) is
+    # set aside whole rather than mixed with rows it doesn't line up with.
+    if os.path.exists(_STATS_FILE) and os.path.getsize(_STATS_FILE) > 0:
+        with open(_STATS_FILE, encoding="utf-8", errors="replace") as f:
+            first = f.readline().rstrip("\n")
+        if first != hdr:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            os.replace(_STATS_FILE, os.path.join(_STATS_DIR, f"eval_stats.before-{stamp}.log"))
     # A zero-byte file (left behind by the pre-fix encoding crash below) still
     # needs its header.
     write_header = (
         not os.path.exists(_STATS_FILE) or os.path.getsize(_STATS_FILE) == 0
     )
-
-    def _fmt(key: str, val: str) -> str:
-        w = _STATS_COL_WIDTHS[key]
-        return val.rjust(w) if key.endswith("_ms") else val.ljust(w)
 
     clean = {}
     for k in _STATS_FIELDS:
@@ -609,7 +616,6 @@ def _write_stats(row: dict) -> None:
     # log stayed empty — the pipeline had no latency telemetry at all.
     with open(_STATS_FILE, "a", encoding="utf-8") as f:
         if write_header:
-            hdr = " │ ".join(_fmt(k, _STATS_HEADERS[k]) for k in _STATS_FIELDS)
             sep = "─┼─".join("─" * _STATS_COL_WIDTHS[k] for k in _STATS_FIELDS)
             f.write(f"{hdr}\n{sep}\n")
         line = " │ ".join(_fmt(k, clean[k]) for k in _STATS_FIELDS)
@@ -638,8 +644,6 @@ class StockEvaluator:
         self._finnhub   = FinnhubClient()
         self._finbert   = FinBERTClient()
         self._brave     = BraveNewsClient()
-        self._momo      = MomoClient()
-        self._momo.connect_polling()
         self.watchlist: list[WatchlistEntry] = []
         self.watchlist_symbols: set[str] = set()
         self.last_fail_reason: str = ""
@@ -764,7 +768,7 @@ class StockEvaluator:
     def refresh_news(self, entry: WatchlistEntry, exclude_titles: set[str] | None = None, *, allow_older: bool = False) -> bool:
         """Re-query news sources for an existing entry and update it in place.
 
-        Runs Momo → Finnhub → Brave cascade. If newer news is found the
+        Runs Finnhub → Brave cascade. If newer news is found the
         entry's news fields and catalyst quality are updated.
 
         *exclude_titles* — set of headline strings to skip (marked as noise).
@@ -781,7 +785,6 @@ class StockEvaluator:
         exclude_titles = (exclude_titles or set()) | _stored_noise
 
         _news_lookback_min = int(_MarketCalendar.lookback(2).total_seconds() / 60)
-        _fetch_since = datetime.now(tz=timezone.utc) - timedelta(minutes=_news_lookback_min)
         _co_name = ""
         _us_company = True
 
@@ -804,27 +807,7 @@ class StockEvaluator:
         def _is_fresh(arts: list) -> bool:
             return bool(arts and arts[0].published_at >= _session_cutoff)
 
-        # 1) Momo
-        try:
-            momo_news = self._momo.get_news(symbol)
-            if momo_news:
-                from market_data.finnhub_client import FinnhubNewsArticle
-                raw = [
-                    FinnhubNewsArticle(
-                        symbol=n.symbol, title=n.headline, source=n.source,
-                        url=n.url, published_at=n.published_at or datetime.now(tz=timezone.utc),
-                        summary="",
-                    )
-                    for n in momo_news
-                    if n.published_at and n.published_at >= _fetch_since
-                ]
-                arts, cnt, sent = self._filter_and_score(raw, symbol, _co_name, us_company=_us_company, skip_relevance=True, exclude_titles=exclude_titles)
-                if cnt > 0:
-                    articles, news_count, avg_sentiment, _news_source = arts, cnt, sent, "momo"
-        except Exception as exc:
-            logger.debug(f"[{symbol}] News refresh momo error: {exc}")
-
-        # 2) Finnhub
+        # 1) Finnhub
         if not _is_fresh(articles) and FINNHUB_ENABLED:
             try:
                 raw = self._finnhub.get_recent_news(symbol, minutes_back=_news_lookback_min)
@@ -834,7 +817,7 @@ class StockEvaluator:
             except Exception as exc:
                 logger.debug(f"[{symbol}] News refresh finnhub error: {exc}")
 
-        # 3) Brave
+        # 2) Brave
         if not _is_fresh(articles) and BRAVE_ENABLED:
             try:
                 raw = self._brave.search_ticker_news(symbol)
@@ -949,7 +932,7 @@ class StockEvaluator:
         # description/exchange) for unmatched symbols.  Detect both the
         # original "all numeric fields zero" shape and the secondary
         # signal of missing description/exchange so we bail fast instead
-        # of letting parallel candle/Momo calls fire against a bogus sym.
+        # of letting parallel candle and news calls fire against a bogus sym.
         no_quote = (
             quote.last is None and quote.volume == 0 and quote.avg_volume == 0
         )
@@ -1215,7 +1198,6 @@ class StockEvaluator:
         self, raw_articles: list, symbol: str, co_name: str, *,
         use_entity: bool = False, us_company: bool = True,
         exclude_titles: set[str] | None = None,
-        skip_relevance: bool = False,
     ) -> tuple[list, int, Optional[float]]:
         """Filter articles for relevance, count them, and compute sentiment.
 
@@ -1224,19 +1206,16 @@ class StockEvaluator:
         if no entity scores exist. Otherwise score with FinBERT directly.
 
         *exclude_titles* — headlines to skip (user-marked noise).
-        *skip_relevance* — skip _is_relevant_article (Momo already scopes by ticker).
 
         Returns (filtered_articles, count, avg_sentiment).
         """
         _exclude = exclude_titles or set()
-        _noise_re = StockEvaluator._NOISE_RE if (skip_relevance and NOISE_FILTER_TITLE) else None
         articles = [
             a for a in raw_articles
-            if (skip_relevance or self._is_relevant_article(
+            if self._is_relevant_article(
                     a.title, symbol, co_name, us_company=us_company,
-                    summary=getattr(a, 'summary', '')))
+                    summary=getattr(a, 'summary', ''))
             and a.title not in _exclude
-            and (_noise_re is None or not _noise_re.search(a.title))
         ]
         count = len(articles)
         sentiment: Optional[float] = None
@@ -1270,11 +1249,11 @@ class StockEvaluator:
         _news_lookback_min = int(_MarketCalendar.lookback(2).total_seconds() / 60)
 
         # ------------------------------------------------------------------
-        # AV budget check — decide what AV handles vs Momo fallback
+        # AV budget check — decide what AV handles
         # ------------------------------------------------------------------
         if not AV_ENABLED or self._av is None:
             use_av_float = use_av_splits = use_av_news = False
-            logger.debug(f"[{symbol}] AV disabled — float=momo splits=skip news=cascade")
+            logger.debug(f"[{symbol}] AV disabled — float=firecrawl/fmp splits=shared news=cascade")
         else:
             from config import AV_NEWS_ENABLED, AV_CALLS_PER_MIN
             overview_cost = 0 if self._av.overview_cached(symbol) else 1
@@ -1287,14 +1266,14 @@ class StockEvaluator:
             use_av_news = AV_NEWS_ENABLED and budget >= overview_cost + 2
             logger.debug(
                 f"[{symbol}] AV budget={budget}/{AV_CALLS_PER_MIN} — "
-                f"float={'av' if use_av_float else 'momo'} "
+                f"float={'av' if use_av_float else 'skip'} "
                 f"splits={'av' if use_av_splits else 'skip'} "
                 f"news={'av' if use_av_news else 'cascade'}"
             )
 
         # ------------------------------------------------------------------
         # Fire all independent API calls in parallel:
-        #   AV/Momo float, Finnhub profile, AV splits, Finnhub news
+        #   float, Finnhub profile, splits, Finnhub news
         # ------------------------------------------------------------------
 
         def _fetch_float():
@@ -1309,10 +1288,9 @@ class StockEvaluator:
                     source="cache",
                 )
             # stockanalysis.com through Firecrawl first, from the cache shared
-            # with ScalpFeed when either has looked the symbol up this week.
-            # Since 2026-11-18 AV's OVERVIEW is premium on this key, FMP's
-            # shares-float covers large caps only, and Momo's livequote doesn't
-            # answer; they stay below as fallbacks.
+            # with ScalpFeed. Since 2026-11-18 AV's OVERVIEW is premium on this
+            # key and FMP's shares-float covers large caps only; they stay below
+            # as fallbacks.
             if getattr(self, "_firecrawl", None) is not None:
                 try:
                     fc_float = self._firecrawl.get_float(symbol)
@@ -1326,12 +1304,7 @@ class StockEvaluator:
                 if result:
                     result.source = "AV"
                     return result
-                # AV returned nothing — try Momo
-            momo_float = self._momo.get_float(symbol)
-            if momo_float and momo_float.float_shares_m > 0:
-                momo_float.source = "momo"
-                return momo_float
-            # FMP fallback (when AV budget exhausted / Momo failed)
+            # FMP fallback (when AV budget exhausted or AV had none)
             if self._fmp is not None:
                 fmp_float = self._fmp.get_float(symbol)
                 if fmp_float and fmp_float.float_shares_m > 0:
@@ -1497,7 +1470,7 @@ class StockEvaluator:
             logger.warning(f"[{symbol}] AV splits error: {exc}")
             failed_apis.append("av_splits")
 
-        # --- news: YouTube → Momo → Finnhub → AV → Brave ---
+        # --- news: YouTube → Finnhub → AV → Brave ---
         # Keep falling through sources until we find fresh news (within
         # NEWS_FRESH_MIN). Each source that returns articles replaces the
         # previous best. At the end, use whatever we have.
@@ -1506,7 +1479,6 @@ class StockEvaluator:
         articles: list = []
         _news_source = ""
         _session_cutoff, _, _ = news_freshness_cutoffs()
-        _fetch_since = datetime.now(tz=timezone.utc) - timedelta(minutes=_news_lookback_min)
 
         def _is_fresh(arts: list) -> bool:
             return bool(arts and arts[0].published_at >= _session_cutoff)
@@ -1552,29 +1524,7 @@ class StockEvaluator:
                 break  # use the first non-noise headline
             stats["news_youtube_ms"] = f"{(time.perf_counter() - t_n) * 1000:.0f}"
 
-        # 1) Momoscreener (fastest — already in memory, no API key)
-        if not _is_fresh(articles):
-            t_n = time.perf_counter()
-            try:
-                momo_news = self._momo.get_news(symbol)
-                if momo_news:
-                    raw = [
-                        FinnhubNewsArticle(
-                            symbol=n.symbol, title=n.headline, source=n.source,
-                            url=n.url, published_at=n.published_at or datetime.now(tz=timezone.utc),
-                            summary="",
-                        )
-                        for n in momo_news
-                        if n.published_at and n.published_at >= _fetch_since
-                    ]
-                    arts, cnt, sent = self._filter_and_score(raw, symbol, _co_name, us_company=_us_company, skip_relevance=True, exclude_titles=_noise_exclude)
-                    if cnt > 0:
-                        articles, news_count, avg_sentiment, _news_source = arts, cnt, sent, "momo"
-            except Exception as exc:
-                logger.debug(f"[{symbol}] Momo news error: {exc}")
-            stats["news_momo_ms"] = f"{(time.perf_counter() - t_n) * 1000:.0f}"
-
-        # 2) Finnhub (already timed inside the thread)
+        # 1) Finnhub (already timed inside the thread)
         if not _is_fresh(articles):
             t_n = time.perf_counter()
             try:
@@ -1588,7 +1538,7 @@ class StockEvaluator:
                     failed_apis.append("finnhub")
             stats["news_finnhub_net_ms"] = f"{(time.perf_counter() - t_n) * 1000:.0f}"
 
-        # 3) Alpha Vantage (entity sentiment, already timed in thread)
+        # 2) Alpha Vantage (entity sentiment, already timed in thread)
         if not _is_fresh(articles) and use_av_news and "av_news" in futures_map:
             t_n = time.perf_counter()
             try:
@@ -1603,7 +1553,7 @@ class StockEvaluator:
                 failed_apis.append("av_news")
             stats["news_av_ms"] = stats.get("news_av_ms") or f"{(time.perf_counter() - t_n) * 1000:.0f}"
 
-        # 4) Brave Search
+        # 3) Brave Search
         if not _is_fresh(articles) and BRAVE_ENABLED:
             t_n = time.perf_counter()
             try:

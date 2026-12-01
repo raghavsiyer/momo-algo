@@ -44,7 +44,7 @@ Real-time momentum trading engine for low-float small-cap US equities. Scanners 
 
 ```
 main.py  →  scanners.py (background threads)
-                ↓ ticker_q  ("momo" | "youtube" | "seed" | manual input)
+                ↓ ticker_q  ("ibkr" | "youtube" | "seed" | manual input)
          pipeline.py::run_pipeline()
                 ↓
          Stage 1 (StockEvaluator.stage1) → quick quote gate via active provider
@@ -72,7 +72,7 @@ main.py  →  scanners.py (background threads)
 ### Two-Stage Evaluation
 
 - **Stage 1** — Hard filters on a single quote: price range, % change, volume, 1-day RVOL, 5-min RVOL. Fast and cheap. Failures are displayed inline and skipped.
-- **Stage 2** — Parallel API fan-out: float data (FMP/AV/Momo), Finnhub profile (sector, IPO date), AV splits, news cascade (YouTube → Momo → Finnhub → AV → Brave). Float gate must pass before candles stream. Builds `StaticInputs` for scoring.
+- **Stage 2** — Parallel API fan-out: float data (Firecrawl from the cache shared with ScalpFeed, then AV/FMP), Finnhub profile (sector, IPO date), reverse splits from the list shared with ScalpFeed, news cascade (YouTube → Finnhub → AV → Brave). Float gate must pass before candles stream. Builds `StaticInputs` for scoring.
 
 ### Confidence Scoring — quality functions, NOT additive deltas
 
@@ -93,7 +93,7 @@ main.py  →  scanners.py (background threads)
 
 ### Background Scanners
 
-- **Momo scanner** (`_momo_scanner`) — REST polls a momentum screener; confirmation-window logic requires 2 hits within 10s before queuing unevaluated tickers. First poll seeds silently.
+- **IBKR scanner** (`_ibkr_scanner`) — one-shot top-gainers scan each poll; a name entering the ranked list is queued. First poll seeds silently.
 - **YouTube scanner** (`_youtube_scanner`) — Polls a YouTube live chat for ticker mentions and news headlines from a designated author. Applies FinBERT sentiment scoring and noise filtering.
 - **Consumer thread** (`_scanner_consumer`) — Dequeues tickers and runs `run_pipeline`. Handles cache-hit paths, YouTube news injection, and stale-news refresh. "seed" items (queued at startup for cached symbols) restore cached entries — refreshing Stage 1 first when the cache is from a prior ET day — and restart scorers.
 
@@ -105,9 +105,9 @@ All scanner threads communicate via `queue.Queue` + `threading.Lock`-protected s
 
 | Module | Purpose |
 |---|---|
-| `main.py` | CLI REPL (prompt_toolkit), scanner orchestration, bottom-toolbar rendering, commands: list, cache, rank, weights, levels, pos, setup, momo/yt controls, per-ticker refresh/start/stop/float/news/split |
+| `main.py` | CLI REPL (prompt_toolkit), scanner orchestration, bottom-toolbar rendering, commands: list, cache, rank, weights, levels, pos, setup, top, ibkr/yt controls, per-ticker refresh/start/stop/float/news/split |
 | `pipeline.py` | `run_pipeline()` — full ticker evaluation from Stage 1 through display + scorer start; cached-entry Stage-1 refresh helpers |
-| `scanners.py` | Background scanner threads (momo, youtube, consumer) |
+| `scanners.py` | Background scanner threads (ibkr, youtube, the `top` view's live rows, consumer) |
 | `config.py` | All constants, thresholds, API keys (from env), feature flags, `SCORING_GROUPS`, `MarketClock`, color helpers, NYSE holiday calendar |
 | `strategy/evaluator.py` | `StockEvaluator`, `Stage1Result`, `WatchlistEntry` (dataclass), `CompositeEvaluation` wiring |
 | `strategy/scoring.py` | Quality-function engine: `ScoringVariable`, `VariableGroup`, `build_groups()`, `StaticInputs` |
@@ -118,7 +118,6 @@ All scanner threads communicate via `queue.Queue` + `threading.Lock`-protected s
 | `market_data/provider.py` | Provider abstraction — **always go through this** |
 | `market_data/ibkr_rest.py` / `ibkr_stream.py` | `IBKRHistoricalClient` / `IBKRSharedStream` (T&S, quotes, L2 depth) |
 | `market_data/tradier_rest.py` / `tradier_stream.py` | Tradier REST + WebSocket (fallback provider) |
-| `market_data/momo_client.py` | `MomoClient` — momentum screener REST + Socket.IO, float via livequote scraping |
 | `market_data/fmp_client.py` / `alpha_vantage_client.py` / `finnhub_client.py` / `brave_client.py` | Float, splits, profile, IPO date, news providers (AV has per-minute budget tracking) |
 | `market_data/finbert_client.py` / `youtube_client.py` | Local FinBERT sentiment; YouTube live-chat polling + ticker/news extraction |
 | `exec/engine.py` | `SimulationEngine` — simulated entries/exits on live ticks (singleton per scorer) |
@@ -174,9 +173,8 @@ All scanner threads communicate via `queue.Queue` + `threading.Lock`-protected s
 
 ## Important Patterns
 
-- **News cascade**: YouTube → Momo → Finnhub → AV (→ Brave, disabled by default). Each source tried in order; stops when fresh news is found (published within current trading session)
+- **News cascade**: YouTube → Finnhub → AV (→ Brave, disabled by default). Each source tried in order; stops when fresh news is found (published within current trading session)
 - **Noise filtering**: FinBERT scores filter out neutral/irrelevant headlines below `NEWS_NOISE_THRESH`
 - **Cache-first**: Manual input, scanner hits, and startup seeds all check `TickerCache` before running the pipeline; cached entries from a prior ET day get a Stage-1 quote refresh before a scorer starts (the scorer accumulates prints onto `entry.volume`)
-- **Confirmation window**: Momo scanner requires 2 hits within 10 seconds for unevaluated tickers before queuing
 - **Volume-fail retry**: If a ticker fails Stage 1 on volume, it's removed from `queued` so scanners can re-queue it later. Hard failures stay in `queued` permanently
 - **Replay parity**: backtests replay chart_cache data through the same `OrderFlowTracker`/`signals` stack as live — keep live and replay paths behaviorally identical when editing either

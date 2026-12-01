@@ -182,7 +182,7 @@ def test_pipeline_applies_cached_news_before_summary() -> None:
     article = FinnhubNewsArticle(
         symbol="TEST",
         title="TEST announces new catalyst",
-        source="momo",
+        source="finnhub",
         url="",
         published_at=datetime.now(tz=timezone.utc),
         summary="",
@@ -200,12 +200,12 @@ def test_pipeline_applies_cached_news_before_summary() -> None:
             tradier,
             quiet=False,
             allow_manual_rating=False,
-            cached_news=([article], 1, 0.6, "momo"),
+            cached_news=([article], 1, 0.6, "finnhub"),
         )
 
     assert result is not None
     assert captured["news_articles"][0].title == "TEST announces new catalyst"
-    assert captured["news_source"] == "momo"
+    assert captured["news_source"] == "finnhub"
 
 
 def test_pipeline_reuses_single_intraday_seed_for_scorer_and_derived_frames() -> None:

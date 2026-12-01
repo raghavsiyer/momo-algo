@@ -24,18 +24,6 @@
   q / quit          Close open displays, or shutdown if none open
   exit              Shutdown immediately
 
-  MOMO SCANNER
-  ─────────────────────────────────────────────────────────────
-  momo stop         Pause momo polling + disable float/news data
-  momo go           Resume momo polling
-  momo start        Alias for momo go
-  momo poll              Force an immediate poll (scanner must be running)
-  momo interval          Show current poll interval
-  momo fast              Set poll interval to 2s (can be changed in config)
-  momo def               Set poll interval to 5s (default, can be changed in config)
-  momo slow              Set poll interval to 15s (can be changed in config)
-  momo interval <secs>   Set a custom poll interval in seconds
-
   IBKR SCANNER
   ─────────────────────────────────────────────────────────────
   top [N]                Live view of the top N gainers, default 10 (q to close)
