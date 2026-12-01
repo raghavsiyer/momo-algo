@@ -60,6 +60,7 @@ from market_data.finbert_client import FinBERTClient
 from market_data.brave_client import BraveNewsClient
 from market_data.momo_client import MomoClient
 from market_data.firecrawl_float import FirecrawlFloatClient
+from market_data.shared_events import FloatEvents, SharedSplits
 from config import (
     MARKET_DATA_ENABLED, AV_ENABLED, FINNHUB_ENABLED, FINBERT_ENABLED,
     BRAVE_ENABLED, FMP_ENABLED, FIRECRAWL_FLOAT_ENABLED,
@@ -629,7 +630,11 @@ class StockEvaluator:
         self._tradier   = get_historical_client()
         self._av        = None if not AV_ENABLED else AlphaVantageClient()
         self._fmp       = None if not FMP_ENABLED else FMPClient()
-        self._firecrawl = FirecrawlFloatClient() if FIRECRAWL_FLOAT_ENABLED else None
+        # Reverse splits and offering filings shared with ScalpFeed: splits for
+        # Stage 2's catalyst check, both for when a kept float is fetched again.
+        self._splits    = SharedSplits()
+        self._firecrawl = (FirecrawlFloatClient(events=FloatEvents(self._splits))
+                           if FIRECRAWL_FLOAT_ENABLED else None)
         self._finnhub   = FinnhubClient()
         self._finbert   = FinBERTClient()
         self._brave     = BraveNewsClient()
@@ -1348,6 +1353,14 @@ class StockEvaluator:
 
         def _fetch_splits():
             _t = time.perf_counter()
+            # The whole market's reverse splits, shared with ScalpFeed: no
+            # request per stock. Alpha Vantage only when there's no list at
+            # all (no Massive key, and ScalpFeed has never run).
+            shared = getattr(self, "_splits", None)
+            if shared is not None and shared.available:
+                result = shared.most_recent_reverse_split(symbol, days_back=SPLIT_WINDOW_DAYS)
+                stats["splits_ms"] = f"{(time.perf_counter() - _t) * 1000:.0f}"
+                return result
             if use_av_splits:
                 result = self._av.most_recent_reverse_split(symbol, days_back=SPLIT_WINDOW_DAYS)
                 stats["splits_ms"] = f"{(time.perf_counter() - _t) * 1000:.0f}"

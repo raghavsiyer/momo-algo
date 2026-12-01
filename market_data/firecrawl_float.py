@@ -23,9 +23,14 @@ Each lookup costs 5 credits. The answer's statistics have a "shares" section
 The cache, ~/.scalpfeed/float-cache.json, one entry per symbol:
     {"GDHG": {"day": "2026-11-16", "float": 29519326, "sharesOut": 47127140,
               "averageVolume": 5256126, "fetchedMs": 1794860000000}, ...}
-A float found is good for a week; a symbol the site doesn't have (float null)
-until the next Eastern day. Writes merge with what's on disk (newest
-fetchedMs wins per symbol), so the bot and ScalpFeed don't drop each other's.
+A kept float is fetched again by ScalpFeed's own rule (due(), a port of
+FloatSource.Due): at 45 days, or after a reverse split or offering filing since
+its fetch, from the lists the two programs share (market_data/shared_events.py);
+a symbol the site doesn't list, after a week. So whichever program asks first
+pays, and the other reads it. Lookups take the newer of BRK/B and BRK.B, as
+ScalpFeed's monthly list writes the site's spelling. Writes merge with what's
+on disk (newest fetchedMs wins per symbol), so the bot and ScalpFeed don't drop
+each other's.
 
 The key is the same one ScalpFeed uses, apiKey in ~/.scalpfeed/firecrawl.json,
 or FIRECRAWL_API_KEY in the environment. It never goes in the log.
@@ -39,17 +44,27 @@ import math
 import os
 import threading
 import time
-from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional
+from datetime import date, datetime, timedelta, timezone
+from typing import TYPE_CHECKING, Callable, Optional
 from zoneinfo import ZoneInfo
 
 import requests
 
 from market_data.fmp_client import FloatData
 
+if TYPE_CHECKING:
+    from market_data.shared_events import FloatEvents
+
 logger = logging.getLogger(__name__)
 
 ENDPOINT = "https://api.firecrawl.dev/v2/scrape"
+# When a kept float is fetched again: ScalpFeed's rule (FloatSource.Due), so
+# that neither program pays for a float the other would still call current.
+MOST_AGE = timedelta(days=45)                 # with no split or offering since
+ASK_UNLISTED_AGAIN_AFTER = timedelta(days=7)  # a symbol the site doesn't list
+RECHECK_TRADING_DAYS = 5                      # daily re-checks after an event
+# Without current split and offering lists, an event since the fetch can't be
+# seen, so a found float is kept no longer than this (the rule before 12-01).
 KEEP_FOUND = timedelta(days=7)
 RETRY_AFTER_FAILURE_SECS = 600.0
 # A 20-day average volume this many times the float or more means the float is
@@ -147,12 +162,60 @@ def doubtful(facts: dict) -> bool:
     return flt > 0 and avg / flt >= DOUBTFUL_TURNOVER
 
 
-def fresh(facts: dict, utc: datetime) -> bool:
-    """A float found is good for a week; that the site hasn't got a symbol, until the next day."""
-    if known(facts):
-        fetched = datetime.fromtimestamp(int(facts.get("fetchedMs") or 0) / 1000, tz=timezone.utc)
-        return utc - fetched < KEEP_FOUND
-    return facts.get("day") == eastern_day(utc)
+def trading_days_after(start: date, end: date) -> int:
+    """Weekdays after *start* up to *end*, counted no further than one past
+    RECHECK_TRADING_DAYS (FloatSource.TradingDaysAfter)."""
+    n, d = 0, start + timedelta(days=1)
+    while d <= end and n <= RECHECK_TRADING_DAYS:
+        if d.weekday() < 5:
+            n += 1
+        d += timedelta(days=1)
+    return n
+
+
+def due(kept: Optional[dict], last_event: Optional[date], seen: bool, utc: datetime,
+        *, events_current: bool = True) -> bool:
+    """Whether kept facts are due to be fetched again (FloatSource.Due): none
+    kept; not on the site, a week ago; on it without a float, and not asked
+    about today; 45 days old; a split or offering (the last, by Eastern day,
+    not one still to come) after the day they were fetched; or one in the last
+    5 trading days whose effect hasn't been seen on the site, when they weren't
+    fetched today.
+
+    *events_current* False: the split and offering lists are too old to show
+    an event since the fetch, so a found float is kept only KEEP_FOUND.
+    """
+    if kept is None:
+        return True
+    today = eastern_day(utc)
+    fetched = datetime.fromtimestamp(int(kept.get("fetchedMs") or 0) / 1000, tz=timezone.utc)
+    if not known(kept) and math.isnan(_finite(kept.get("sharesOut"))):
+        return utc - fetched >= ASK_UNLISTED_AGAIN_AFTER
+    if not known(kept):
+        return kept.get("day") != today
+    if utc - fetched >= (MOST_AGE if events_current else KEEP_FOUND):
+        return True
+    if last_event is None:
+        return False
+    fetched_day = date.fromisoformat(eastern_day(fetched))
+    today_day = date.fromisoformat(today)
+    if last_event > fetched_day:
+        return True
+    return (not seen and fetched_day < today_day
+            and trading_days_after(last_event, today_day) <= RECHECK_TRADING_DAYS)
+
+
+def kept_facts(cache: dict[str, dict], symbol: str) -> Optional[dict]:
+    """The newer of what's kept under the symbol and under the site's name for
+    it (FloatSource.Kept): the monthly list writes BRK.B, a lookup BRK/B."""
+    mine = cache.get(symbol.upper())
+    site = site_symbol(symbol).upper()
+    if site == symbol.upper():
+        return mine
+    listed = cache.get(site)
+    if mine is None or (listed is not None and listed.get("fetchedMs", 0) > mine.get("fetchedMs", 0)):
+        return listed
+    return mine
 
 
 def read_cache(path: str) -> dict[str, dict]:
@@ -216,8 +279,13 @@ class FirecrawlFloatClient:
         send: Optional[Send] = None,
         utc_now: Optional[Callable[[], datetime]] = None,
         timeout: float = 60.0,
+        events: Optional["FloatEvents"] = None,
     ) -> None:
+        """*events*: the shared split and offering lists the refresh rule
+        reads (shared_events.FloatEvents). Without them a found float is kept
+        KEEP_FOUND."""
         self._cache_path = cache_path
+        self._events = events
         self._key_path = key_path
         self._utc_now = utc_now or (lambda: datetime.now(timezone.utc))
         self._timeout = timeout
@@ -242,14 +310,27 @@ class FirecrawlFloatClient:
         sym = symbol.upper()
         with self._lock:
             now = self._utc_now()
-            cached = read_cache(self._cache_path).get(sym)
-            if cached is not None and fresh(cached, now):
+            cached = kept_facts(read_cache(self._cache_path), sym)
+            if cached is not None and not self._due(sym, cached, now):
                 return cached
             mono = time.monotonic()
             if mono < self._paused_until or mono < self._retry_at.get(sym, 0.0):
                 return cached
             fetched = self._fetch(sym, now)
             return fetched if fetched is not None else cached
+
+    def _due(self, sym: str, kept: dict, now: datetime) -> bool:
+        last, seen, current = None, False, False
+        if self._events is not None and known(kept):
+            try:
+                current = self._events.current()
+                last = self._events.last_event(sym, date.fromisoformat(eastern_day(now)))
+                seen = last is not None and self._events.seen(sym, last)
+            except Exception as exc:
+                # Unreadable lists: the short limit, as with none.
+                logger.debug("[float] split/offering lists unreadable: %s", type(exc).__name__)
+                last, seen, current = None, False, False
+        return due(kept, last, seen, now, events_current=current)
 
     def get_float(self, symbol: str) -> Optional[FloatData]:
         """FloatData for *symbol*, or None when unknown, failed or doubtful."""
