@@ -71,6 +71,32 @@ FEED_FIELDS: dict[str, list[str]] = {
     ],
 }
 
+# The `top` list's link, as ScalpFeed's watchlist subscribes a row
+# (TastytradeMarketVendor.cs): the tape for the last price, Trade for the
+# whole-market day volume and dollar volume, Summary for the closes the % is
+# measured from, and Quote for a price before a quiet name's first print.
+TOP_LIST_FEED_FIELDS: dict[str, list[str]] = {
+    **FEED_FIELDS,
+    "Summary": ["eventType", "eventSymbol", "dayClosePrice", "prevDayClosePrice"],
+    "Quote": ["eventType", "eventSymbol", "bidPrice", "askPrice"],
+}
+
+
+@dataclass(frozen=True)
+class TastytradeSummary:
+    """One dxFeed Summary event: the closes a day's % change is measured from."""
+    symbol: str
+    prev_close: float   # the previous session's close
+    day_close: float    # this session's close, once it has closed (NaN before)
+
+
+@dataclass(frozen=True)
+class TastytradeQuote:
+    """One dxFeed Quote event: tastytrade's bid and ask (not NBBO)."""
+    symbol: str
+    bid: float
+    ask: float
+
 
 class TastytradeConfigError(Exception):
     """The credentials file is missing or incomplete."""
@@ -98,6 +124,23 @@ class QuoteToken:
 
 _refused_token: Optional[str] = None
 _refused_until = 0.0
+
+_shared_apis: dict[str, "TastytradeApi"] = {}
+_shared_apis_lock = threading.Lock()
+
+
+def shared_api(path: Path | str = DEFAULT_CREDENTIALS_PATH) -> "TastytradeApi":
+    """One TastytradeApi per credentials file for the whole process.
+
+    Every link in this process refreshes through it, so two links never race
+    to spend the same refresh token (tastytrade may rotate it on use).
+    """
+    key = str(Path(path))
+    with _shared_apis_lock:
+        api = _shared_apis.get(key)
+        if api is None:
+            api = _shared_apis[key] = TastytradeApi(path)
+        return api
 
 
 class TastytradeApi:
@@ -252,8 +295,14 @@ def parse_feed_data(
     on_trade: Callable[[TastytradeTrade], None],
     arrival: float,
     arrival_wall: float,
+    on_summary: Optional[Callable[[TastytradeSummary], None]] = None,
+    on_quote: Optional[Callable[[TastytradeQuote], None]] = None,
 ) -> None:
-    """Decode a COMPACT FEED_DATA ``data`` array: ["TimeAndSale", [...], "Trade", [...]]."""
+    """Decode a COMPACT FEED_DATA ``data`` array: ["TimeAndSale", [...], "Trade", [...]].
+
+    Summary and Quote rows go to *on_summary* / *on_quote*, and are skipped
+    without one.
+    """
     if not isinstance(data, list):
         return
     i = 0
@@ -299,6 +348,19 @@ def parse_feed_data(
                     size=_num(row.get("size")),
                     day_volume=_num(row.get("dayVolume")),
                     arrival=arrival,
+                    day_turnover=_num(row.get("dayTurnover")),
+                ))
+            elif name == "Summary" and on_summary is not None:
+                on_summary(TastytradeSummary(
+                    symbol=symbol,
+                    prev_close=_num(row.get("prevDayClosePrice")),
+                    day_close=_num(row.get("dayClosePrice")),
+                ))
+            elif name == "Quote" and on_quote is not None:
+                on_quote(TastytradeQuote(
+                    symbol=symbol,
+                    bid=_num(row.get("bidPrice")),
+                    ask=_num(row.get("askPrice")),
                 ))
 
 
@@ -321,10 +383,14 @@ def _default_connect(url: str):
 
 
 class DxLinkTapeLink:
-    """One DXLink socket carrying TimeAndSale and Trade for every symbol added.
+    """One DXLink socket carrying *feed_fields*' events for every symbol added.
 
-    Runs on its own daemon thread; callbacks (prints, trades, live changes)
-    fire there. ``add``/``remove`` may be called from any thread.
+    By default TimeAndSale and Trade, for the merged tape. The `top` list runs
+    its own with ``TOP_LIST_FEED_FIELDS`` and ``label="top"``, so its symbols
+    never reach the tape and its subscriptions never touch the tape's.
+
+    Runs on its own daemon thread; callbacks (prints, trades, summaries, live
+    changes) fire there. ``add``/``remove`` may be called from any thread.
     """
 
     def __init__(
@@ -335,12 +401,21 @@ class DxLinkTapeLink:
         on_live_change: Callable[[bool], None],
         *,
         connect: Callable[[str], Any] = _default_connect,
+        feed_fields: dict[str, list[str]] = FEED_FIELDS,
+        on_summary: Optional[Callable[[TastytradeSummary], None]] = None,
+        on_quote: Optional[Callable[[TastytradeQuote], None]] = None,
+        label: str = "tape",
     ) -> None:
         self._api = api
         self._on_print = on_print
         self._on_trade = on_trade
+        self._on_summary = on_summary
+        self._on_quote = on_quote
         self._on_live_change = on_live_change
         self._connect = connect
+        self._fields = {k: list(v) for k, v in feed_fields.items()}
+        self._label = label
+        self._tag = "[tasty]" if label == "tape" else f"[tasty:{label}]"
         self._lock = threading.Lock()
         self._symbols: set[str] = set()
         self._ops: list[tuple[str, str]] = []
@@ -348,7 +423,7 @@ class DxLinkTapeLink:
         self._thread: Optional[threading.Thread] = None
         self._token: Optional[QuoteToken] = None
         self._ws = None
-        self._layouts: dict[str, list[str]] = {k: list(v) for k, v in FEED_FIELDS.items()}
+        self._layouts: dict[str, list[str]] = {k: list(v) for k, v in self._fields.items()}
         self._ready = False
         self._live = False
         self._delayed_logged = False
@@ -361,7 +436,7 @@ class DxLinkTapeLink:
 
     def start(self) -> None:
         if self._thread is None:
-            self._thread = threading.Thread(target=self._run, daemon=True, name="tastytrade-tape")
+            self._thread = threading.Thread(target=self._run, daemon=True, name=f"tastytrade-{self._label}")
             self._thread.start()
 
     def stop(self, timeout: float = 3.0) -> None:
@@ -403,13 +478,16 @@ class DxLinkTapeLink:
             except _Delayed:
                 wait = DELAYED_RETRY_SECS
             except _Reconnect as exc:
-                logger.info("[tasty] reconnecting: %s", exc)
+                logger.info("%s reconnecting: %s", self._tag, exc)
                 wait = None
             except TastytradeConfigError as exc:
-                logger.error("[tasty] %s — tastytrade tape off", exc)
+                logger.error("%s %s — tastytrade %s off", self._tag, exc, self._label)
                 return
             except Exception as exc:
-                logger.warning("[tasty] link failed: %s: %s", type(exc).__name__, exc)
+                # stop() closes the socket under the session, which then
+                # raises; that is the shutdown, not a failure.
+                if not self._stop.is_set():
+                    logger.warning("%s link failed: %s: %s", self._tag, type(exc).__name__, exc)
                 wait = None
             finally:
                 self._close_socket()
@@ -431,8 +509,8 @@ class DxLinkTapeLink:
         if not token.is_real_time:
             if not self._delayed_logged:
                 self._delayed_logged = True
-                logger.error("[tasty] DELAYED DATA: tastytrade returned feed level %r, about "
-                             "15 minutes behind — not putting it on the tape", token.level)
+                logger.error("%s DELAYED DATA: tastytrade returned feed level %r, about "
+                             "15 minutes behind — not using it", self._tag, token.level)
             self._token = None
             raise _Delayed()
         return token
@@ -458,7 +536,7 @@ class DxLinkTapeLink:
                 if time.time() - token.fetched > QUOTE_TOKEN_MAX_AGE_SECS:
                     token = self._fresh_token()
                     self._send({"type": "AUTH", "channel": 0, "token": token.token})
-                    logger.info("[tasty] quote token refreshed")
+                    logger.info("%s quote token refreshed", self._tag)
             try:
                 text = self._ws.recv(timeout=0.5)
             except TimeoutError:
@@ -473,7 +551,8 @@ class DxLinkTapeLink:
             if kind == "FEED_DATA":
                 if message.get("channel") == FEED_CHANNEL:
                     parse_feed_data(message.get("data"), self._layouts, self._on_print,
-                                    self._on_trade, arrival, arrival_wall)
+                                    self._on_trade, arrival, arrival_wall,
+                                    on_summary=self._on_summary, on_quote=self._on_quote)
             elif kind == "AUTH_STATE":
                 if message.get("state") == "UNAUTHORIZED":
                     if auth_sent:
@@ -489,7 +568,7 @@ class DxLinkTapeLink:
                 self._send({"type": "FEED_SETUP", "channel": FEED_CHANNEL,
                             "acceptAggregationPeriod": AGGREGATION_PERIOD,
                             "acceptDataFormat": "COMPACT",
-                            "acceptEventFields": FEED_FIELDS})
+                            "acceptEventFields": self._fields})
             elif kind == "FEED_CONFIG":
                 fields = message.get("eventFields")
                 if isinstance(fields, dict):
@@ -499,11 +578,11 @@ class DxLinkTapeLink:
                 if not self._ready:
                     self._ready = True
                     self._subscribe_all()
-                    logger.info("[tasty] feed ready: level=%s aggregation=%s",
-                                token.level, message.get("aggregationPeriod"))
+                    logger.info("%s feed ready: level=%s aggregation=%s",
+                                self._tag, token.level, message.get("aggregationPeriod"))
                     self._set_live(True)
             elif kind in ("ERROR", "CHANNEL_CLOSED"):
-                logger.warning("[tasty] %s: %s", kind, str(message)[:300])
+                logger.warning("%s %s: %s", self._tag, kind, str(message)[:300])
 
     # -- helpers ---------------------------------------------------------------------
 
@@ -517,7 +596,7 @@ class DxLinkTapeLink:
             symbols = sorted(self._symbols)
             self._ops.clear()
         self._send({"type": "FEED_SUBSCRIPTION", "channel": FEED_CHANNEL, "reset": True,
-                    "add": [{"type": t, "symbol": s} for s in symbols for t in FEED_FIELDS]})
+                    "add": [{"type": t, "symbol": s} for s in symbols for t in self._fields]})
 
     def _flush_ops(self) -> None:
         with self._lock:
@@ -526,10 +605,10 @@ class DxLinkTapeLink:
         removes = [s for op, s in ops if op == "remove"]
         if adds:
             self._send({"type": "FEED_SUBSCRIPTION", "channel": FEED_CHANNEL,
-                        "add": [{"type": t, "symbol": s} for s in adds for t in FEED_FIELDS]})
+                        "add": [{"type": t, "symbol": s} for s in adds for t in self._fields]})
         if removes:
             self._send({"type": "FEED_SUBSCRIPTION", "channel": FEED_CHANNEL,
-                        "remove": [{"type": t, "symbol": s} for s in removes for t in FEED_FIELDS]})
+                        "remove": [{"type": t, "symbol": s} for s in removes for t in self._fields]})
 
     def _close_socket(self) -> None:
         ws, self._ws = self._ws, None
@@ -546,4 +625,4 @@ class DxLinkTapeLink:
             try:
                 self._on_live_change(live)
             except Exception:
-                logger.exception("[tasty] live-change callback failed")
+                logger.exception("%s live-change callback failed", self._tag)

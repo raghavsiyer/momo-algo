@@ -500,6 +500,59 @@ def _ibkr_scanner(
 
 
 # ---------------------------------------------------------------------------
+# Live rows for the `top` view
+# ---------------------------------------------------------------------------
+
+# How often the ranked names are re-synced onto the top list's link and the
+# view repainted. Bounds the wait for the first prices after `top` opens.
+_TOP_LIST_TICK_SECS = 0.5
+
+
+def _top_list_sync(
+    stop_event: threading.Event,
+    scan_source,
+    quotes,
+    active: Callable[[], bool],
+    *,
+    on_change: Callable | None = None,
+    tick_secs: float = _TOP_LIST_TICK_SECS,
+) -> None:
+    """Keep *quotes* (a ``TopListQuotes``) subscribed to the latest scan.
+
+    The scan returns only symbol and rank, so without this the `top` view
+    has a price only for names the algo has evaluated. While *active()* (the
+    view is open) every ranked name is on the top list's tastytrade link;
+    once it closes, none are. *on_change* repaints, at most once a tick and
+    only when a row moved.
+
+    Its own thread rather than a step in the scan loop, so the link's
+    handshake never delays a scan; and tastytrade, so it costs no Gateway
+    connection against the 32-client cap.
+    """
+    shown_version = None
+    try:
+        while not stop_event.is_set():
+            is_active = active()
+            symbols: list[str] = []
+            if is_active:
+                rows = list(getattr(scan_source, "latest_scan", []) or [])
+                symbols = [r.symbol for r in rows if validate_ticker(r.symbol)]
+            try:
+                quotes.sync(symbols)
+            except Exception:
+                logger.debug("[scanner:ibkr] top list sync failed", exc_info=True)
+            if is_active and on_change is not None and quotes.version != shown_version:
+                shown_version = quotes.version
+                try:
+                    on_change()
+                except Exception:
+                    logger.debug("[scanner:ibkr] top list repaint failed", exc_info=True)
+            stop_event.wait(tick_secs)
+    finally:
+        quotes.stop()
+
+
+# ---------------------------------------------------------------------------
 # YouTube scanner — helpers
 # ---------------------------------------------------------------------------
 

@@ -64,6 +64,7 @@ from market_data.finnhub_client import FinnhubNewsArticle
 from market_data.youtube_client import YouTubeLiveChatClient
 from market_data.modernbert_client import ModernBERTNewsClassifier
 from market_data.chat_logger import ChatShadowLogger
+from market_data.top_list_quotes import TopListQuotes
 from chart_cache import load_candle_cache, load_timesales_cache
 from cache import TickerCache, apply_cached_news
 from exec.sim_logger import SimFill, SimTradeLogger, summarize_closed_trades
@@ -77,7 +78,7 @@ from pipeline import (
     _refresh_cached_stage1_snapshot,
 )
 from display import _print_stock_summary, print_watchlist, watch_status_line, format_live_weights, format_levels, format_top_gainers, format_tape, format_order_book, set_app, print_levels, print_live_detail
-from scanners import _momo_scanner, _ibkr_scanner, _youtube_scanner, _scanner_consumer, _inject_yt_news, _is_soft_failure, _failures_are_soft, RateLimitedSymbolResolver
+from scanners import _momo_scanner, _ibkr_scanner, _top_list_sync, _youtube_scanner, _scanner_consumer, _inject_yt_news, _is_soft_failure, _failures_are_soft, RateLimitedSymbolResolver
 
 import queue
 
@@ -432,6 +433,10 @@ _log_handler.setFormatter(logging.Formatter(
 _log_handler.addFilter(_DedupFilter())
 logging.root.setLevel(logging.INFO)
 logging.root.addHandler(_log_handler)
+# ib_insync logs every execution/commission report at INFO, and the Gateway
+# replays the whole day's fills to each new API connection — one per thread —
+# so the console floods with repeats. Keep its warnings and errors only.
+logging.getLogger("ib_insync").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -845,6 +850,7 @@ def main() -> None:
     ibkr_paused = threading.Event()      # set = scanner paused
     ibkr_force_poll = threading.Event()  # set = wake scanner immediately
     ibkr_interval: list[int] = [_state.get("ibkr_interval", SCANNER_IBKR_INTERVAL)]
+    top_quotes = TopListQuotes()         # live rows for the `top` view; its link opens on first use
     yt_paused = threading.Event()       # set = scanner paused
     yt_force_poll = threading.Event()    # set = wake scanner immediately
     yt_interval: list = [_state.get("yt_interval", None)]   # int = fixed; None (default, or set via "yt auto") = server hint
@@ -980,6 +986,17 @@ def main() -> None:
                 args=(ticker_q, scanner_stop, evaluator, cache, queued, ibkr_client, ibkr_paused, ibkr_interval, _ibkr_ready, ibkr_force_poll, pipeline_done, scanner_lock, muted_tickers, scorers),
                 kwargs={"on_scan": _on_ibkr_scan, "on_drop": _on_ibkr_drop},
                 daemon=True, name="scanner-ibkr",
+            )
+            t.start()
+            scanner_threads.append(t)
+
+            # Live rows for `top`: puts the ranked names on the top list's
+            # tastytrade link while the view is open.
+            t = threading.Thread(
+                target=_top_list_sync,
+                args=(scanner_stop, ibkr_client, top_quotes, lambda: _top_active),
+                kwargs={"on_change": _on_ibkr_scan},
+                daemon=True, name="scanner-ibkr-top",
             )
             t.start()
             scanner_threads.append(t)
@@ -1324,6 +1341,7 @@ def main() -> None:
                 interval=ibkr_interval[0],
                 rejected=_rejected_syms,
                 limit=_top_limit,
+                quotes=top_quotes.snapshot(),
             ))
         # Order-flow views. Each renders from a plain-data copy the scorer
         # assembles under its own lock; a None view means the stream thread

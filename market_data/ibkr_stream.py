@@ -583,8 +583,8 @@ class IBKRSharedStream:
             logger.info("IBKRSharedStream: tastytrade tape off (TASTYTRADE_TAPE_ENABLED) — IBKR's tape only")
             return
         try:
-            from market_data.tastytrade_stream import DxLinkTapeLink, TastytradeApi
-            api = TastytradeApi(TASTYTRADE_CREDENTIALS_PATH)
+            from market_data.tastytrade_stream import DxLinkTapeLink, shared_api
+            api = shared_api(TASTYTRADE_CREDENTIALS_PATH)
             tape = MergedTape(self._dispatch_print, TAPE_MODE)
         except Exception as exc:
             logger.warning("IBKRSharedStream: no tastytrade tape (%s) — IBKR's tape only", exc)

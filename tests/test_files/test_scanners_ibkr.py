@@ -411,3 +411,66 @@ class TestIBKRScannerDropCallback:
             )
         # The feed survived and kept queueing new entrants.
         assert ("ibkr", "KIDZ") in out
+
+
+
+# ---------------------------------------------------------------------------
+# _top_list_sync — live rows for the `top` view
+# ---------------------------------------------------------------------------
+
+class _QuotesStub:
+    def __init__(self, *, fail=False):
+        self.synced: list[list[str]] = []
+        self.version = 0
+        self.stopped = False
+        self.fail = fail
+
+    def sync(self, symbols):
+        self.synced.append(list(symbols))
+        if self.fail:
+            raise RuntimeError("link down")
+        self.version += 1
+
+    def stop(self):
+        self.stopped = True
+
+
+class TestTopListSync:
+    """The top list's link carries the ranked names only while `top` is open."""
+
+    def _run(self, *, active_value: bool, quotes=None, rows=None):
+        stop = threading.Event()
+
+        def _active():
+            stop.set()  # one pass through the loop, then exit
+            return active_value
+
+        quotes = quotes if quotes is not None else _QuotesStub()
+        scan = SimpleNamespace(latest_scan=rows if rows is not None else
+                               [ScannerRow("ACMR", 0), ScannerRow("IONQ", 1)])
+        on_change = MagicMock()
+        scanners._top_list_sync(stop, scan, quotes, _active, on_change=on_change)
+        return quotes, on_change
+
+    def test_open_view_puts_every_ranked_name_on_the_link_and_repaints(self):
+        quotes, on_change = self._run(active_value=True)
+        assert quotes.synced == [["ACMR", "IONQ"]]
+        on_change.assert_called_once()
+
+    def test_closed_view_takes_every_name_off_and_never_repaints(self):
+        quotes, on_change = self._run(active_value=False)
+        assert quotes.synced == [[]]
+        on_change.assert_not_called()
+
+    def test_invalid_symbols_stay_off_the_link(self):
+        quotes, _ = self._run(active_value=True,
+                              rows=[ScannerRow("ACMR", 0), ScannerRow("BRK B", 1)])
+        assert quotes.synced == [["ACMR"]]
+
+    def test_a_failed_sync_neither_kills_the_loop_nor_skips_the_link_shutdown(self):
+        quotes, _ = self._run(active_value=True, quotes=_QuotesStub(fail=True))
+        assert quotes.stopped
+
+    def test_the_link_is_closed_when_the_loop_ends(self):
+        quotes, _ = self._run(active_value=True)
+        assert quotes.stopped

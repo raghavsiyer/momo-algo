@@ -411,6 +411,7 @@ class TastytradeTrade:
     size: float
     day_volume: float = math.nan
     arrival: float = 0.0
+    day_turnover: float = math.nan   # the day's dollar volume, whole market
 
 
 # ---------------------------------------------------------------------------

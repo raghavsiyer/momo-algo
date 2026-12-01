@@ -4,11 +4,12 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from config import SCORING_GROUPS
+from config import SCORING_GROUPS, _dim
 from display import (
     _levels_in_range, _print_stock_summary, format_live_weights,
     format_order_book, format_top_gainers, format_tape, print_live_detail,
 )
+from market_data.top_list_quotes import TopQuote
 from strategy.scoring import build_groups
 
 
@@ -492,6 +493,104 @@ class TestFormatTopGainers(unittest.TestCase):
     def test_minute_scale_age_is_abbreviated(self):
         out = _plain(format_top_gainers([_Row("ACMR", 0)], age_secs=185.0))
         self.assertIn("3m ago", out.splitlines()[0])
+
+    def test_stream_quote_prices_a_name_the_algo_never_evaluated(self):
+        out = _plain(format_top_gainers(
+            [_Row("TDIC", 0)], age_secs=1.0, quotes={"TDIC": _tq(2.06, 14.4)},
+        ))
+        row = out.splitlines()[-1]
+        self.assertIn("$2.06", row)
+        self.assertIn("+14.4%", row)
+        # A quote is not an evaluation — the row must not claim one.
+        self.assertNotIn("cached", row)
+        self.assertNotIn("live", row)
+
+    def test_stream_quote_beats_the_older_evaluation_snapshot(self):
+        out = _plain(format_top_gainers(
+            [_Row("ACMR", 0)], age_secs=1.0,
+            cache=_CacheStub({"ACMR": _entry(10.0, 25.0)}),
+            quotes={"ACMR": _tq(11.0, 37.5)},
+        ))
+        row = out.splitlines()[-1]
+        self.assertIn("$11.00", row)
+        self.assertIn("+37.5%", row)
+        self.assertIn("cached", row)
+
+    def test_live_price_rebases_off_the_stream_quote(self):
+        out = _plain(format_top_gainers(
+            [_Row("ACMR", 0)], age_secs=1.0,
+            quotes={"ACMR": _tq(10.0, 25.0)},  # close = 8.00
+            scorers={"ACMR": _ScorerStub(12.0)},
+        ))
+        row = out.splitlines()[-1]
+        self.assertIn("$12.00", row)
+        self.assertIn("+50.0%", row)
+
+    def test_stream_rows_carry_volume_dollar_volume_float_and_rotation(self):
+        out = _plain(format_top_gainers(
+            [_Row("VGAS", 0)], age_secs=1.0,
+            quotes={"VGAS": _tq(2.10, 110.1, volume=15_941_878, dollar_volume=31_676_137,
+                               float_shares=3_900_000)},
+        ))
+        lines = out.splitlines()
+        self.assertIn("Vol", lines[2])
+        self.assertIn("Float", lines[2])
+        row = lines[-1]
+        for text in ("15.9M", "$31.7M", "3.9M", "4.1×"):
+            self.assertIn(text, row)
+
+    def test_rotation_under_one_shows_two_decimals(self):
+        out = _plain(format_top_gainers(
+            [_Row("ACMR", 0)], age_secs=1.0,
+            quotes={"ACMR": _tq(5.0, 12.0, volume=430_000, float_shares=1_000_000)},
+        ))
+        self.assertIn("0.43×", out.splitlines()[-1])
+
+    def test_unknown_stream_values_show_dashes(self):
+        out = _plain(format_top_gainers(
+            [_Row("ACMR", 0), _Row("IONQ", 1)], age_secs=1.0,
+            quotes={"ACMR": _tq(5.0, 12.0)},
+        ))
+        acmr, ionq = out.splitlines()[-2:]
+        self.assertGreaterEqual(acmr.count("—"), 4)   # vol, $vol, float, rotation
+        self.assertIn("IONQ", ionq)
+
+    def test_no_extra_columns_without_the_stream(self):
+        out = _plain(format_top_gainers(
+            [_Row("ACMR", 0)], age_secs=1.0,
+            cache=_CacheStub({"ACMR": _entry(10.0, 25.0)}),
+        ))
+        self.assertNotIn("Float", out)
+        self.assertEqual(len(out.splitlines()), 3)
+
+    def test_sub_dollar_prices_keep_the_watchlists_decimals(self):
+        out = _plain(format_top_gainers(
+            [_Row("ZNB", 0), _Row("WETO", 1)], age_secs=1.0,
+            quotes={"ZNB": _tq(0.2653, 19.1), "WETO": _tq(0.0841, 30.0)},
+        ))
+        znb, weto = out.splitlines()[-2:]
+        self.assertIn("$0.265", znb)
+        self.assertIn("$0.0841", weto)
+
+    def test_unknown_change_shows_a_dash_not_nan(self):
+        out = _plain(format_top_gainers(
+            [_Row("ACMR", 0)], age_secs=1.0, quotes={"ACMR": _tq(5.0, float("nan"))},
+        ))
+        row = out.splitlines()[-1]
+        self.assertIn("$5.00", row)
+        self.assertNotIn("nan", row)
+
+    def test_midpoint_price_is_dimmed(self):
+        out = format_top_gainers(
+            [_Row("OOMA", 0)], age_secs=1.0, quotes={"OOMA": _tq(20.16, 11.6, midpoint=True)},
+        )
+        self.assertIn(_dim("  $20.16"), out.splitlines()[-1])
+
+
+def _tq(price, change_pct, *, midpoint=False, volume=float("nan"),
+        dollar_volume=float("nan"), float_shares=float("nan")):
+    return TopQuote(price=price, change_pct=change_pct, midpoint=midpoint, volume=volume,
+                    dollar_volume=dollar_volume, float_shares=float_shares)
 
 
 def _make_book_view(bids, asks, **over) -> SimpleNamespace:

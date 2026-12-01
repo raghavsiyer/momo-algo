@@ -8,6 +8,7 @@ Contains all presentation logic:
 """
 
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -1136,6 +1137,7 @@ def format_top_gainers(
     interval: int | None = None,
     rejected=None,
     limit: int | None = None,
+    quotes: dict | None = None,
 ) -> str:
     """Format the latest IBKR top-gainers scan as an ANSI string.
 
@@ -1145,6 +1147,14 @@ def format_top_gainers(
     scan rows themselves carry only symbol/rank/exchange, and issuing a
     quote fetch from the render path would open a second IB connection
     against the Gateway's client cap.
+
+    *quotes* maps symbol → ``TopQuote`` from the top list's own tastytrade
+    link (market_data/top_list_quotes.py), so names the algo never evaluated
+    still show a price.  Precedence per row: the scorer's live tape price,
+    then that quote, then the evaluation snapshot in *cache*.  With any
+    quotes, the rows also carry volume, dollar volume, float and float
+    rotation, as ScalpFeed's Quantower watchlist does; a price that is the
+    quote's midpoint (no print yet) is dimmed.
 
     *rejected* names are dropped from the view entirely. These failed a
     structural gate (price band, float, static confidence) that no amount
@@ -1160,6 +1170,7 @@ def format_top_gainers(
     scanner has not produced one yet.
     """
     _scorers = scorers or {}
+    _quotes = quotes or {}
     _watching = watchlist_symbols or set()
     _rejected = rejected or set()
     _scanned = len(rows)
@@ -1190,7 +1201,10 @@ def format_top_gainers(
         meta.append(_y("paused"))
     if meta:
         head += f"  {_dim('·')}  {_dim('  ·  '.join(meta))}"
-    lines = [head, f"  {'─' * 52}"]
+    # The extra columns only when the stream is feeding the view: without it
+    # they'd be a row of dashes on every line.
+    extras = bool(_quotes)
+    lines = [head, f"  {'─' * (61 if extras else 52)}"]
 
     if age_secs is None:
         lines.append(f"  {_dim('waiting for first scan...')}")
@@ -1202,6 +1216,12 @@ def format_top_gainers(
             "  no symbols currently clearing the scan filters"
         ))
         return "\n".join(lines)
+
+    if extras:
+        lines.append(_dim(
+            f"  {'':>3} {'':<6} {'Price':>8}  {'Chg':>7}  {'Vol':>6}  {'$Vol':>7}  "
+            f"{'Float':>6}  {'Rot':>6}"
+        ))
 
     for i, row in enumerate(rows, 1):
         sym = row.symbol
@@ -1227,25 +1247,48 @@ def format_top_gainers(
             except Exception:
                 pass
 
-        eval_price = float(getattr(entry, "price", 0.0) or 0.0) if entry is not None else 0.0
-        eval_chg = float(getattr(entry, "change_pct", 0.0) or 0.0) if entry is not None else 0.0
-        price = live_price or eval_price or None
-        # entry.price and entry.change_pct come from the same quote, so the
-        # previous close they imply is exact — re-basing a live tape price on
-        # it gives a live %, rather than pairing a fresh price with the stale
-        # % from evaluation time.
-        chg = eval_chg
-        if live_price and eval_price > 0 and eval_chg > -100.0:
-            prev_close = eval_price / (1.0 + eval_chg / 100.0)
+        # Base quote: the stream's is live, the evaluation snapshot can be
+        # hours old, so the stream wins when it has the name.
+        sq = _quotes.get(sym)
+        if sq is not None:
+            base_price, base_chg = float(sq.price), float(sq.change_pct)
+        elif entry is not None:
+            base_price = float(getattr(entry, "price", 0.0) or 0.0)
+            base_chg = float(getattr(entry, "change_pct", 0.0) or 0.0)
+        else:
+            base_price = base_chg = 0.0
+        price = live_price or base_price or None
+        # The base price and % come from the same quote, so the close they
+        # imply is exact — re-basing a live tape price on it gives a live %,
+        # rather than pairing a fresh price with the base's stale %.
+        chg = base_chg
+        if live_price and base_price > 0 and math.isfinite(base_chg) and base_chg > -100.0:
+            prev_close = base_price / (1.0 + base_chg / 100.0)
             if prev_close > 0:
                 chg = (live_price - prev_close) / prev_close * 100.0
 
-        price_s = f"${price:.2f}" if price else "—"
-        if chg:
+        price_s = _top_price(price) if price else "—"
+        price_col = " " * max(0, 8 - len(price_s)) + price_s
+        if price and not live_price and sq is not None and sq.midpoint:
+            price_col = _dim(price_col)
+        if chg and math.isfinite(chg):
             chg_plain = f"{chg:+.1f}%"
             chg_s = " " * max(0, 7 - len(chg_plain)) + (_g if chg > 0 else _r)(chg_plain)
         else:
             chg_s = " " * 6 + _dim("—")
+
+        cols = ""
+        if extras:
+            vol = sq.volume if sq is not None else math.nan
+            dvol = sq.dollar_volume if sq is not None else math.nan
+            flt = sq.float_shares if sq is not None else math.nan
+            rot = sq.rotation if sq is not None else math.nan
+            cols = "  ".join((
+                _top_col(_compact(vol), 6),
+                _top_col(("$" + _compact(dvol)) if _compact(dvol) != "—" else "—", 7),
+                _top_col(_compact(flt), 6),
+                _top_col(_rotation(rot), 6),
+            )) + "  "
 
         if sym in _watching:
             tag = _c("watching")
@@ -1257,9 +1300,43 @@ def format_top_gainers(
             tag = ""
 
         lines.append(
-            f"  {_dim(f'{i:>2}.')} {_b(f'{sym:<6}')} {price_s:>8}  {chg_s}  {tag}".rstrip()
+            f"  {_dim(f'{i:>2}.')} {_b(f'{sym:<6}')} {price_col}  {chg_s}  {cols}{tag}".rstrip()
         )
     return "\n".join(lines)
+
+
+def _top_price(price: float) -> str:
+    """2 decimals from $1, 3 under, 4 under 10 cents — the user's choice for
+    the Quantower watchlist (2026-11-06 / 11-11)."""
+    if price < 0.10:
+        return f"${price:.4f}"
+    if price < 1.0:
+        return f"${price:.3f}"
+    return f"${price:.2f}"
+
+
+def _compact(n: float) -> str:
+    """21,280,000 → 21.3M; '—' when unknown."""
+    if not isinstance(n, (int, float)) or not math.isfinite(n) or n <= 0:
+        return "—"
+    for div, suffix in ((1e9, "B"), (1e6, "M"), (1e3, "K")):
+        if n >= div:
+            v = n / div
+            return f"{v:.1f}{suffix}" if v < 100 else f"{v:.0f}{suffix}"
+    return f"{n:.0f}"
+
+
+def _rotation(r: float) -> str:
+    """One decimal from 1.0×, two under, as ScalpFeed's Rotation × column."""
+    if not isinstance(r, (int, float)) or not math.isfinite(r) or r <= 0:
+        return "—"
+    return f"{r:.1f}×" if r >= 1.0 else f"{r:.2f}×"
+
+
+def _top_col(text: str, width: int) -> str:
+    """Right-aligned; a bare dash dimmed."""
+    padded = " " * max(0, width - len(text)) + text
+    return _dim(padded) if text == "—" else padded
 
 
 # ---------------------------------------------------------------------------

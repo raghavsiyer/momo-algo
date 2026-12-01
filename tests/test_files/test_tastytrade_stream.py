@@ -15,8 +15,11 @@ import market_data.tastytrade_stream as ts_mod
 from market_data.tape_merge import MergedTape, TastytradePrint, TastytradeTrade
 from market_data.tastytrade_stream import (
     FEED_FIELDS,
+    TOP_LIST_FEED_FIELDS,
     DxLinkTapeLink,
     QuoteToken,
+    TastytradeQuote,
+    TastytradeSummary,
     TastytradeApi,
     TastytradeApiError,
     TastytradeConfigError,
@@ -279,6 +282,93 @@ def test_a_delayed_feed_is_never_used():
     with pytest.raises(_Delayed):
         link._session()
     assert "ws" not in holder, "no socket is opened for delayed data"
+
+
+# ---------------------------------------------------------------------------
+# The `top` list's link: Summary, Quote and dollar volume
+# ---------------------------------------------------------------------------
+
+def test_trade_carries_the_days_dollar_volume():
+    trade = ["Trade", "ABC", 1700000000123, 2.5, 150.0, 1234567.0, 3000000.0, True]
+    _, trades = _collect(["Trade", trade])
+    assert trades[0].day_turnover == 3000000.0
+
+
+def test_summary_and_quote_rows_reach_their_callbacks_and_are_skipped_without_them():
+    summary = ["Summary", "ABC", 1.80, 1.35]
+    quote = ["Quote", "ABC", 2.11, 2.14]
+    data = ["Summary", summary, "Quote", quote]
+    summaries, quotes = [], []
+    parse_feed_data(data, TOP_LIST_FEED_FIELDS, lambda p: None, lambda t: None, 0.0, 0.0,
+                    on_summary=summaries.append, on_quote=quotes.append)
+    assert summaries == [TastytradeSummary("ABC", prev_close=1.35, day_close=1.80)]
+    assert quotes == [TastytradeQuote("ABC", bid=2.11, ask=2.14)]
+    prints, trades = _collect(data, TOP_LIST_FEED_FIELDS)   # no summary/quote callbacks
+    assert prints == [] and trades == []
+
+
+def test_top_list_link_subscribes_its_own_event_types():
+    messages = [
+        {"type": "AUTH_STATE", "state": "UNAUTHORIZED"},
+        {"type": "AUTH_STATE", "state": "AUTHORIZED"},
+        {"type": "CHANNEL_OPENED", "channel": 1},
+        {"type": "FEED_CONFIG", "channel": 1, "eventFields": TOP_LIST_FEED_FIELDS},
+        {"type": "FEED_DATA", "channel": 1, "data": ["Summary", ["Summary", "ABC", 1.8, 1.35]]},
+    ]
+    holder, summaries = {}, []
+
+    def connect(url):
+        holder["ws"] = _FakeSocket(link, messages)
+        return holder["ws"]
+
+    link = DxLinkTapeLink(_FakeApi(), lambda p: None, lambda t: None, lambda live: None,
+                          connect=connect, feed_fields=TOP_LIST_FEED_FIELDS,
+                          on_summary=summaries.append, label="top")
+    link.add("ABC")
+    link._session()
+    sent = holder["ws"].sent
+    setup = next(m for m in sent if m["type"] == "FEED_SETUP")
+    assert set(setup["acceptEventFields"]) == {"TimeAndSale", "Trade", "Summary", "Quote"}
+    sub = next(m for m in sent if m["type"] == "FEED_SUBSCRIPTION")
+    assert {a["type"] for a in sub["add"]} == {"TimeAndSale", "Trade", "Summary", "Quote"}
+    assert summaries == [TastytradeSummary("ABC", prev_close=1.35, day_close=1.8)]
+
+
+def test_stopping_the_link_is_not_logged_as_a_failure(caplog):
+    link, *_ = _link([])
+
+    def closed_by_stop():
+        link._stop.set()
+        raise RuntimeError("ConnectionClosedOK: sent 1000 (OK)")
+
+    link._session = closed_by_stop
+    with caplog.at_level("WARNING", logger="market_data.tastytrade_stream"):
+        link._run()
+    assert "link failed" not in caplog.text
+
+
+def test_a_real_failure_is_still_logged(caplog):
+    link, *_ = _link([])
+    calls = {"n": 0}
+
+    def drops_once():
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("socket reset")
+        link._stop.set()
+
+    link._session = drops_once
+    with patch.object(ts_mod, "BACKOFF_SECS", (0,)), \
+         caplog.at_level("WARNING", logger="market_data.tastytrade_stream"):
+        link._run()
+    assert "link failed: RuntimeError: socket reset" in caplog.text
+
+
+def test_one_api_per_credentials_file_for_the_whole_process(tmp_path, monkeypatch):
+    monkeypatch.setattr(ts_mod, "_shared_apis", {})
+    path = tmp_path / "tastytrade.json"
+    path.write_text(json.dumps({"client_id": "c", "client_secret": "s", "refresh_token": "r"}))
+    assert ts_mod.shared_api(path) is ts_mod.shared_api(str(path))
 
 
 # ---------------------------------------------------------------------------
