@@ -3,12 +3,7 @@ market_data/fmp_client.py
 
 Financial Modeling Prep (FMP) API integration.
 
-Endpoints used:
-    Float:   GET https://financialmodelingprep.com/stable/shares-float
-             → fields: symbol, floatShares, outstandingShares, freeFloat (%)
-             floatShares = true tradeable float (outstanding minus restricted)
-             This is the real float — not a proxy.
-
+Endpoints used (no float: that comes from Firecrawl only):
     Splits:  GET https://financialmodelingprep.com/stable/splits-company
              → fields: date, numerator, denominator
              Reverse split detection: denominator > numerator
@@ -25,7 +20,6 @@ Usage:
     from market_data.fmp_client import FMPClient
     client = FMPClient()
 
-    float_data  = client.get_float("ACMR")
     splits      = client.get_reverse_splits("ACMR", days_back=30)
     ipo_date    = client.get_ipo_date("ACMR")
     profile     = client.get_profile("ACMR")
@@ -52,13 +46,13 @@ _BASE = "https://financialmodelingprep.com"
 
 @dataclass
 class FloatData:
-    """True tradeable float from FMP shares-float endpoint."""
+    """A stock's tradeable float, from whichever provider found it."""
     symbol: str
     float_shares: float          # raw share count (not in millions)
     float_shares_m: float        # float_shares / 1_000_000 — convenient for scoring
     outstanding_shares: float    # total outstanding
     free_float_pct: float        # float_shares / outstanding * 100
-    source: str = ""             # provider that supplied the data ("firecrawl", "AV", "fmp", "cache", etc.)
+    source: str = ""             # provider that supplied the data ("firecrawl", "cache", "none")
 
 
 @dataclass
@@ -90,7 +84,7 @@ class CompanyProfile:
 
 class FMPClient:
     """
-    FMP REST client for float and company profile.
+    FMP REST client for company profile and IPO date.
     Reads FMP_API_KEY from environment.
     """
 
@@ -124,39 +118,6 @@ class FMPClient:
         except requests.exceptions.RequestException as exc:
             logger.warning(f"FMP request failed on {path}: {exc}")
             return []
-
-    # ------------------------------------------------------------------
-    # Float
-    # ------------------------------------------------------------------
-
-    def get_float(self, symbol: str) -> Optional[FloatData]:
-        """
-        Fetch true tradeable float from FMP stable shares-float endpoint.
-        Returns None if the symbol is not found or data is missing.
-
-        FMP endpoint: GET /stable/shares-float?symbol=ACMR
-        Response: [{ symbol, floatShares, outstandingShares, freeFloat }]
-        freeFloat is returned as a percentage (e.g. 85.3 means 85.3%).
-        """
-        data = self._get("/stable/shares-float", params={"symbol": symbol})
-        if not data or not isinstance(data, list):
-            return None
-
-        row = data[0]
-        float_shares = float(row.get("floatShares") or 0)
-        outstanding = float(row.get("outstandingShares") or 0)
-        free_float_pct = float(row.get("freeFloat") or 0)
-
-        if float_shares <= 0:
-            return None
-
-        return FloatData(
-            symbol=symbol,
-            float_shares=float_shares,
-            float_shares_m=float_shares / 1_000_000,
-            outstanding_shares=outstanding,
-            free_float_pct=free_float_pct,
-        )
 
     # ------------------------------------------------------------------
     # Splits

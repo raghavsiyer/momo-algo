@@ -67,7 +67,7 @@ Low volume or RVOL should lower thesis quality or block readiness criteria, not 
 **Deep enrichment fan-out** (4-6 API calls, parallel)
 
 If the quote prefilter passes, we fan out in parallel to gather everything needed for the stock thesis/static score:
-- **Float** — stockanalysis.com through Firecrawl, from the cache shared with ScalpFeed; Alpha Vantage and FMP as fallbacks. Must be ≤ 50M shares (the float gate). This is a hard stop — if float is too high, the stock doesn't fit the low-float momentum thesis.
+- **Float** — stockanalysis.com through Firecrawl, from the cache shared with ScalpFeed (the only float source). Must be ≤ 50M shares (the float gate). This is a hard stop — if float is too high, the stock doesn't fit the low-float momentum thesis.
 - **Company profile** — sector, industry, IPO date (via Finnhub/FMP)
 - **Splits** — checks for recent reverse splits (from the whole-market list shared with ScalpFeed, from Massive), which changes how we interpret the move
 - **News** — this is a cascade: YouTube headlines → Finnhub → Alpha Vantage (→ Brave web search, off by default). Each source is tried in order and we stop as soon as we find news published during the current trading session. All headlines are FinBERT-scored for sentiment.
@@ -230,9 +230,9 @@ Every external data provider has an on/off feature flag in `config.py`. When a p
 |---|---|---|
 | Tradier REST | `TRADIER_ENABLED` | Quotes, candles at multiple timeframes (10s, 1m, 15m, daily) |
 | Tradier WebSocket | `TRADIER_STREAM_ENABLED` | Real-time Time & Sales prints + L1 NBBO quotes |
-| Alpha Vantage | `AV_ENABLED` | Float, company profile, splits, entity-sentiment news. Has a built-in budget tracker (calls/min) |
+| Alpha Vantage | `AV_ENABLED` | Reverse splits when there's no shared list, entity-sentiment news, company profile (not float). Has a built-in budget tracker (calls/min) |
 | Finnhub | `FINNHUB_ENABLED` | Company profile, recent news articles |
-| FMP | `FMP_ENABLED` | Float, IPO date, company profile |
+| FMP | `FMP_ENABLED` | IPO date, company profile |
 | Brave Search | `BRAVE_ENABLED` | Web search fallback for news when other sources come up empty (**off by default** — general web search returns foreign-language/off-ticker results that FinBERT then scores) |
 | FinBERT | `FINBERT_ENABLED` | Local transformer model for headline sentiment classification |
 | YouTube | `SCANNER_YT_ENABLED` | Live chat polling for the YouTube scanner |

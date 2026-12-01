@@ -72,7 +72,7 @@ main.py  →  scanners.py (background threads)
 ### Two-Stage Evaluation
 
 - **Stage 1** — Hard filters on a single quote: price range, % change, volume, 1-day RVOL, 5-min RVOL. Fast and cheap. Failures are displayed inline and skipped.
-- **Stage 2** — Parallel API fan-out: float data (Firecrawl from the cache shared with ScalpFeed, then AV/FMP), Finnhub profile (sector, IPO date), reverse splits from the list shared with ScalpFeed, news cascade (YouTube → Finnhub → AV → Brave). Float gate must pass before candles stream. Builds `StaticInputs` for scoring.
+- **Stage 2** — Parallel API fan-out: float data (Firecrawl, from the cache shared with ScalpFeed; the only float source), Finnhub profile (sector, IPO date), reverse splits from the list shared with ScalpFeed, news cascade (YouTube → Finnhub → AV → Brave). Float gate must pass before candles stream. Builds `StaticInputs` for scoring.
 
 ### Confidence Scoring — quality functions, NOT additive deltas
 

@@ -714,6 +714,50 @@ class TestEvaluatorRegressions(unittest.TestCase):
 
 
 
+class TestFloatSources(unittest.TestCase):
+    """Float comes from Firecrawl only: not Alpha Vantage, not FMP (12-01)."""
+
+    def _stage2_without_a_firecrawl_float(self, *, av_enabled):
+        evaluator = StockEvaluator.__new__(StockEvaluator)
+        evaluator._eval_stats = {}
+        evaluator.last_fail_reason = ""
+        evaluator._firecrawl = MagicMock()
+        evaluator._firecrawl.get_float.return_value = None
+        evaluator._fmp = MagicMock()
+        evaluator._fmp.get_ipo_date.return_value = None
+        evaluator._finnhub = MagicMock()
+        evaluator._finnhub.get_profile.return_value = None
+        evaluator._finnhub.get_recent_news.return_value = []
+        evaluator._av = MagicMock()
+        evaluator._av.budget = 5
+        evaluator._brave = MagicMock()
+        evaluator._finbert = MagicMock()
+        evaluator._filter_and_score = MagicMock(return_value=([], 0, None))
+        s1 = Stage1Result(symbol="TEST", price=5.0, change_pct=12.0, volume=1_000_000,
+                          avg_volume=100_000, rvol_1day=10.0, rvol_5min=5.0, daily_high=5.2, passed=True)
+        with patch("strategy.evaluator.AV_ENABLED", av_enabled), \
+             patch("strategy.evaluator.FINNHUB_ENABLED", True), \
+             patch("strategy.evaluator.BRAVE_ENABLED", False):
+            entry = evaluator._stage2(s1, df_daily=None)
+        return evaluator, entry
+
+    def test_neither_alpha_vantage_nor_fmp_has_a_float_lookup(self):
+        from market_data.alpha_vantage_client import AlphaVantageClient
+        from market_data.fmp_client import FMPClient
+        self.assertFalse(hasattr(AlphaVantageClient, "get_float"))
+        self.assertFalse(hasattr(FMPClient, "get_float"))
+
+    def test_no_firecrawl_float_fails_the_gate_without_asking_anyone_else(self):
+        for av_enabled in (True, False):
+            evaluator, entry = self._stage2_without_a_firecrawl_float(av_enabled=av_enabled)
+            evaluator._firecrawl.get_float.assert_called_once()
+            self.assertNotIn("get_float", [c[0] for c in evaluator._av.method_calls])
+            self.assertNotIn("get_float", [c[0] for c in evaluator._fmp.method_calls])
+            # No stand-in 2M float any more when AV is off.
+            self.assertIsNone(entry)
+            self.assertEqual(evaluator.last_fail_reason, "no float data (Firecrawl had none)")
+
+
 class TestEvalStatsLog(unittest.TestCase):
     """logs/eval_stats.log lost its Momo column on 2026-12-01."""
 

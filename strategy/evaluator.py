@@ -15,7 +15,7 @@ STAGE 1 — Tradier hard filter (price / volume / rvol)
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 STAGE 2 — Enrichment filter
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-    Float:     < FLOAT_MAX_M shares (hard cutoff — true float from FMP/AV)
+    Float:     < FLOAT_MAX_M shares (hard cutoff — true float from Firecrawl)
     News:      last 2 trading days (fresh = within 60 min)
     Splits:    reverse split window 30 days
     IPO:       recent = within 365 days
@@ -297,7 +297,7 @@ class WatchlistEntry:
     rvol_5min: float
     daily_high: float
 
-    # Stage 2 — FMP
+    # Stage 2 — enrichment
     float_shares_m: float
     free_float_pct: float
     sector: str
@@ -1252,21 +1252,16 @@ class StockEvaluator:
         # AV budget check — decide what AV handles
         # ------------------------------------------------------------------
         if not AV_ENABLED or self._av is None:
-            use_av_float = use_av_splits = use_av_news = False
-            logger.debug(f"[{symbol}] AV disabled — float=firecrawl/fmp splits=shared news=cascade")
+            use_av_splits = use_av_news = False
+            logger.debug(f"[{symbol}] AV disabled — splits=shared news=cascade")
         else:
             from config import AV_NEWS_ENABLED, AV_CALLS_PER_MIN
-            overview_cost = 0 if self._av.overview_cached(symbol) else 1
             budget = self._av.budget
-            # Float only needs the OVERVIEW call (1 or 0 if cached)
-            use_av_float = budget >= overview_cost
-            # Splits costs 1 additional call beyond overview
-            use_av_splits = budget >= overview_cost + 1
-            # News costs 1 more on top of splits
-            use_av_news = AV_NEWS_ENABLED and budget >= overview_cost + 2
+            # Splits cost 1 call (only with no shared split list), news 1 more
+            use_av_splits = budget >= 1
+            use_av_news = AV_NEWS_ENABLED and budget >= 2
             logger.debug(
                 f"[{symbol}] AV budget={budget}/{AV_CALLS_PER_MIN} — "
-                f"float={'av' if use_av_float else 'skip'} "
                 f"splits={'av' if use_av_splits else 'skip'} "
                 f"news={'av' if use_av_news else 'cascade'}"
             )
@@ -1287,10 +1282,9 @@ class StockEvaluator:
                     free_float_pct=100.0,
                     source="cache",
                 )
-            # stockanalysis.com through Firecrawl first, from the cache shared
-            # with ScalpFeed. Since 2026-11-18 AV's OVERVIEW is premium on this
-            # key and FMP's shares-float covers large caps only; they stay below
-            # as fallbacks.
+            # stockanalysis.com through Firecrawl, from the cache shared with
+            # ScalpFeed: the only float source (Alpha Vantage and FMP dropped
+            # 2026-12-01; both stopped answering for small caps on 11-18).
             if getattr(self, "_firecrawl", None) is not None:
                 try:
                     fc_float = self._firecrawl.get_float(symbol)
@@ -1299,24 +1293,6 @@ class StockEvaluator:
                     fc_float = None
                 if fc_float and fc_float.float_shares_m > 0:
                     return fc_float
-            if use_av_float:
-                result = self._av.get_float(symbol)
-                if result:
-                    result.source = "AV"
-                    return result
-            # FMP fallback (when AV budget exhausted or AV had none)
-            if self._fmp is not None:
-                fmp_float = self._fmp.get_float(symbol)
-                if fmp_float and fmp_float.float_shares_m > 0:
-                    fmp_float.source = "fmp"
-                    return fmp_float
-            if not AV_ENABLED:
-                return FloatData(
-                    symbol=symbol, float_shares=2_000_000,
-                    float_shares_m=2.0, outstanding_shares=2_000_000,
-                    free_float_pct=100.0,
-                    source="default",
-                )
             return None
 
         def _fetch_profile():
@@ -1375,7 +1351,7 @@ class StockEvaluator:
             float_data = futures_map["float"].result()
         except Exception as exc:
             logger.warning(f"[{symbol}] Float fetch error: {exc}")
-            failed_apis.append("av_float")
+            failed_apis.append("float")
             stats["failed_apis"] = ",".join(failed_apis)
             if not skip_float_gate:
                 return None
@@ -1384,12 +1360,12 @@ class StockEvaluator:
         if float_data is None:
             if not skip_float_gate:
                 logger.warning(f"[{symbol}] No float data returned")
-                failed_apis.append("av_float")
+                failed_apis.append("float")
                 stats["failed_apis"] = ",".join(failed_apis)
                 # Name the real cause: without this the caller's fallback
                 # reported "float > 50M shares" for a lookup that never
                 # returned any float at all.
-                self.last_fail_reason = "no float data (all float sources failed)"
+                self.last_fail_reason = "no float data (Firecrawl had none)"
                 return None
             # Stub float so evaluation can continue for display
             from market_data.fmp_client import FloatData

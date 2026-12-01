@@ -1,10 +1,11 @@
 """
 market_data/alpha_vantage_client.py
 
-Alpha Vantage API integration — alternate data provider replacing FMP + Finnhub.
+Alpha Vantage API integration: reverse splits (when there's no shared list),
+entity-sentiment news, company profile. Not float (2026-12-01).
 
 Endpoints used:
-    OVERVIEW:        Company fundamentals → float, profile (sector, industry, IPO date)
+    OVERVIEW:        Company fundamentals → profile (sector, industry, IPO date)
     SPLITS:          Split history
     NEWS_SENTIMENT:  News with per-ticker sentiment scores
 
@@ -14,7 +15,6 @@ Usage:
     from market_data.alpha_vantage_client import AlphaVantageClient
     client = AlphaVantageClient()
 
-    float_data = client.get_float("ACMR")
     profile    = client.get_profile("ACMR")
     articles   = client.get_recent_news("ACMR", minutes_back=60)
     splits     = client.get_splits("ACMR")
@@ -36,7 +36,7 @@ from market_data import resilient_session
 logger = logging.getLogger(__name__)
 
 # Re-use existing dataclasses for seamless drop-in
-from market_data.fmp_client import FloatData, CompanyProfile, SplitEvent
+from market_data.fmp_client import CompanyProfile, SplitEvent
 from market_data.finnhub_client import FinnhubNewsArticle
 
 # ---------------------------------------------------------------------------
@@ -93,11 +93,6 @@ class AlphaVantageClient:
             while self._call_log and self._call_log[0] < now - self._RATE_WINDOW:
                 self._call_log.popleft()
             return max(0, self._RATE_LIMIT - len(self._call_log))
-
-    def overview_cached(self, symbol: str) -> bool:
-        """True if OVERVIEW for *symbol* is already cached (costs 0 calls)."""
-        with self._lock:
-            return symbol.upper() in self._overview_cache
 
     def _get(self, params: dict) -> dict | list:
         """Execute a GET request against AV (direct or RapidAPI) with 429 retry."""
@@ -165,45 +160,6 @@ class AlphaVantageClient:
         with self._lock:
             cached = self._overview_cache.setdefault(sym, data)
             return cached
-
-    # ------------------------------------------------------------------
-    # Float  (drop-in replacement for FMPClient.get_float)
-    # ------------------------------------------------------------------
-
-    def get_float(self, symbol: str) -> Optional[FloatData]:
-        """
-        Fetch float data from the OVERVIEW endpoint.
-
-        AV fields used:
-            SharesFloat         → float_shares
-            SharesOutstanding   → outstanding_shares
-        """
-        data = self._get_overview(symbol)
-        if not data:
-            return None
-
-        try:
-            outstanding = float(data.get("SharesOutstanding") or 0)
-            float_shares = float(data.get("SharesFloat") or 0)
-        except (TypeError, ValueError):
-            return None
-
-        if float_shares <= 0:
-            return None
-
-        # AV sometimes swaps the two fields (float > outstanding).
-        if outstanding > 0 and float_shares > outstanding:
-            float_shares, outstanding = outstanding, float_shares
-
-        free_float_pct = (float_shares / outstanding * 100) if outstanding > 0 else 0.0
-
-        return FloatData(
-            symbol=symbol.upper(),
-            float_shares=float_shares,
-            float_shares_m=float_shares / 1_000_000,
-            outstanding_shares=outstanding,
-            free_float_pct=free_float_pct,
-        )
 
     # ------------------------------------------------------------------
     # Profile  (drop-in replacement for FMPClient.get_profile)
