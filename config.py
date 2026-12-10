@@ -163,8 +163,9 @@ IBKR_CLIENT_ID:         int  = int(os.getenv("IBKR_CLIENT_ID", "10"))
 IBKR_MAX_CONNECTIONS:   int  = int(os.getenv("IBKR_MAX_CONNECTIONS", "32"))
 IBKR_L2_ROWS:           int  = int(os.getenv("IBKR_L2_ROWS", "10"))
 # Max concurrent market-depth (L2) subscriptions. IBKR grants 3 depth lines
-# by default; extra symbols degrade gracefully to L1-only order flow.
-IBKR_L2_MAX_DEPTH_SUBS: int  = int(os.getenv("IBKR_L2_MAX_DEPTH_SUBS", "3"))
+# by default; the algo takes 2 of them. Extra symbols degrade gracefully to
+# L1-only order flow.
+IBKR_L2_MAX_DEPTH_SUBS: int  = int(os.getenv("IBKR_L2_MAX_DEPTH_SUBS", "2"))
 # Venues IBKR's smart depth leaves out on this account: its Error 2152 lists
 # ARCA, BEX (Nasdaq BX) and NYSE under "Need additional market data
 # permissions", and ARCA's own book is refused (354). Each venue's top of book

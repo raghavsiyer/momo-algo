@@ -423,7 +423,8 @@ class IBKRSharedStream:
         self._prev_ask: dict[str, float] = {}
         self._prev_l1_last: dict[str, float] = {}
         self._seq: dict[str, int] = {}
-        # L2 depth: IBKR grants a limited number of depth lines (default 3).
+        # L2 depth: IBKR grants a limited number of depth lines; the stream
+        # holds at most IBKR_L2_MAX_DEPTH_SUBS of them.
         # Free lines idle-fill first-come; when full, only a strictly higher
         # pin evicts. Losers degrade gracefully back to L1-only order flow.
         self._depth_tickers: dict[str, object] = {}   # symbol -> reqMktDepth Ticker
