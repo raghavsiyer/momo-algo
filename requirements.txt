@@ -14,3 +14,4 @@ requests==2.33.1
 torch==2.11.0
 transformers==5.5.0
 websockets==16.0
+google-auth>=2.30   # webscan: writes to Firebase with a service account

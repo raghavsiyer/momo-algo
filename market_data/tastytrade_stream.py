@@ -88,6 +88,7 @@ class TastytradeSummary:
     symbol: str
     prev_close: float   # the previous session's close
     day_close: float    # this session's close, once it has closed (NaN before)
+    day_open: float = math.nan   # this session's open, when the link asks for dayOpenPrice
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,7 @@ def parse_feed_data(
                     symbol=symbol,
                     prev_close=_num(row.get("prevDayClosePrice")),
                     day_close=_num(row.get("dayClosePrice")),
+                    day_open=_num(row.get("dayOpenPrice")),
                 ))
             elif name == "Quote" and on_quote is not None:
                 on_quote(TastytradeQuote(
@@ -583,6 +585,12 @@ class DxLinkTapeLink:
                     self._set_live(True)
             elif kind in ("ERROR", "CHANNEL_CLOSED"):
                 logger.warning("%s %s: %s", self._tag, kind, str(message)[:300])
+                if kind == "ERROR" and message.get("error") == "UNAUTHORIZED":
+                    # The server refuses the token and closes the socket. Reconnecting
+                    # with the same token failed every 30 s for hours (webscan,
+                    # 2026-12-03, a token under 24 h old), so mint a fresh one.
+                    self._token = None
+                    raise _Reconnect("quote token was refused")
 
     # -- helpers ---------------------------------------------------------------------
 

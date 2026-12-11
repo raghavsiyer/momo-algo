@@ -1,0 +1,63 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "status": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "day": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "gainers": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "hod": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "ru": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "quotes": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "news": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true",
+      ".indexOn": ["ms"]
+    },
+    "halts": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "newsSrc": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "sounds": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "charts": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "sessions": {
+      ".read": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true"
+    },
+    "requests": {
+      "quote": {
+        "$client": {
+          ".write": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true",
+          ".validate": "!newData.exists() || (newData.isString() && newData.val().length <= 12)"
+        }
+      },
+      "chart": {
+        "$client": {
+          ".write": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true",
+          ".validate": "!newData.exists() || (newData.isString() && newData.val().length <= 16)"
+        }
+      },
+      "sounds": {
+        "$panel": {
+          ".write": "auth != null && auth.token.email_verified == true && root.child('allowedEmails').child(auth.token.email.toLowerCase().replace('.', ',')).val() == true",
+          ".validate": "!newData.exists() || (($panel == 'hod' || $panel == 'ru' || $panel == 'newsroom' || $panel == 'halts') && newData.hasChild('at') && newData.child('at').isNumber())"
+        }
+      }
+    }
+  }
+}

@@ -140,6 +140,23 @@ class FMPClient:
         Response: [{ ipoDate, sector, industry, companyName, exchangeShortName, ... }]
         Returns None if symbol not found.
         """
+        # The shared file ScalpFeed and the web scanner use too (market_data/company_cache.py):
+        # one FMP call per stock across all three programs.
+        from market_data import company_cache
+        entry = company_cache.profile(symbol)
+        if entry is not None:
+            if not (entry.get("name") or entry.get("code")):
+                return None                      # FMP has no profile for it
+            return CompanyProfile(
+                symbol=symbol,
+                name=entry.get("name") or "",
+                sector=entry.get("sector") or "",
+                industry=entry.get("industry") or "",
+                exchange=entry.get("exchange") or "",
+                ipo_date=entry.get("ipoDate") or None,
+                country=entry.get("code") or "",
+            )
+
         data = self._get("/stable/profile", params={"symbol": symbol})
         if not data or not isinstance(data, list):
             return None

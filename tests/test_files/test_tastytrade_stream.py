@@ -277,6 +277,17 @@ def test_a_refused_quote_token_reconnects_with_a_new_one():
     assert link._token is None
 
 
+def test_an_unauthorized_error_drops_the_token_too():
+    # tastytrade can refuse a cached token with an ERROR and close the socket,
+    # without a second AUTH_STATE; reusing that token failed for hours.
+    messages = [{"type": "AUTH_STATE", "state": "UNAUTHORIZED"},
+                {"type": "ERROR", "channel": 0, "error": "UNAUTHORIZED", "message": "Authentication failed"}]
+    link, *_ = _link(messages)
+    with pytest.raises(_Reconnect):
+        link._session()
+    assert link._token is None
+
+
 def test_a_delayed_feed_is_never_used():
     link, holder, *_ = _link([], level="demo")
     with pytest.raises(_Delayed):
