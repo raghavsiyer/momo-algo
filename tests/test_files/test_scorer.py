@@ -56,7 +56,7 @@ from display import watch_status_line
 from exec.order_flow import OrderFlowTracker
 from exec.setup_logger import SetupSignalLogger
 from technical_analysis.resistance import ResistanceMap
-from technical_analysis.patterns import PatternSnapshot, PatternSignal
+from technical_analysis.patterns import PatternSnapshot, PatternSignal, pullback_trigger_level
 
 
 class TestSessionKeyBoundaries(unittest.TestCase):
@@ -1452,6 +1452,22 @@ class TestBreakoutCandleRejection(unittest.TestCase):
 
         self.assertEqual(scorer._entry.setup_pattern_name, "pullback_pending")
         self.assertIsNone(scorer._entry.setup_resolved_at)
+
+    def test_sub_dollar_break_needs_a_print_above_the_exact_high(self):
+        ts = datetime(2026, 12, 7, 13, 45, 30, tzinfo=timezone.utc)
+        for price, expected in ((0.7301, "pullback_pending"), (0.7344, "pullback_pending"),
+                                (0.7345, "pullback_new_high")):
+            scorer = _make_scorer()
+            scorer._is_near_hod = lambda _price: True
+            scorer._update_setup_pattern_confidence(PatternSnapshot(signals=[
+                PatternSignal(
+                    name="pullback_pending", bias="bullish", strength=0.85,
+                    price_level=pullback_trigger_level(0.7344), timeframe="1min",
+                    candle_count=5, pullback_depth=0.10,
+                )
+            ]))
+            scorer._check_intracandle_breakout(price, ts)
+            self.assertEqual(scorer._entry.setup_pattern_name, expected, price)
 
     def test_rejected_level_blocks_candle_close_resolved_path(self):
         scorer = _make_scorer()

@@ -32,6 +32,7 @@ from technical_analysis.patterns import (
     detect_head_and_shoulders,
     detect_pullback_new_high,
     detect_pullback_pending,
+    pullback_trigger_level,
     detect_pullback_detected,
     detect_breakout_pullback,
     detect_support_bounce,
@@ -446,6 +447,34 @@ class TestPullbackNewHigh(unittest.TestCase):
         resolved = detect_pullback_new_high(df, timeframe="1min")
         self.assertEqual(len(resolved), 1)
         self.assertEqual(resolved[0].name, "pullback_new_high")
+
+    def test_sub_dollar_trigger_is_the_exact_candle_high(self):
+        # RDHL 2026-12-07 13:45 shape: a 0.7344 high stored as 0.73 fired a
+        # "new high" on a 0.7301 print.
+        opens =  [0.640, 0.665, 0.690, 0.7318, 0.7262]
+        highs =  [0.668, 0.692, 0.736, 0.7344, 0.7400]
+        lows =   [0.638, 0.660, 0.688, 0.7211, 0.7240]
+        closes = [0.665, 0.690, 0.732, 0.7300, 0.7390]
+        df = _candle_df(opens, highs, lows, closes)
+
+        pending = detect_pullback_pending(df[:-1], "10sec")
+        self.assertEqual([s.price_level for s in pending], [0.7344])
+        self.assertIn("trigger=$0.7344", pending[0].detail)
+
+        resolved = detect_pullback_new_high(df, "10sec")
+        self.assertEqual([s.price_level for s in resolved], [0.7344])
+
+        # Mid-candle: the trigger is the leg high.
+        detected = detect_pullback_detected(
+            df[:3], current_price=0.7250, current_open=0.7318, timeframe="10sec"
+        )
+        self.assertEqual([s.price_level for s in detected], [0.736])
+
+    def test_trigger_level_rounds_to_cents_only_from_a_dollar(self):
+        self.assertEqual(pullback_trigger_level(0.403054), 0.403054)
+        self.assertEqual(pullback_trigger_level(0.9996), 0.9996)
+        self.assertEqual(pullback_trigger_level(1.0), 1.0)
+        self.assertEqual(pullback_trigger_level(3.3899), 3.39)
 
     def test_pullback_longer_than_leg_still_rejected(self):
         # 2 green leg candles, 3 red pullback candles → still invalid.

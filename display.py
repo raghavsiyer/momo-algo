@@ -16,6 +16,7 @@ from prompt_toolkit import ANSI as _ANSI_class
 
 from strategy.evaluator import StockEvaluator
 from strategy.scoring import StaticInputs, LiveInputs, build_groups
+from technical_analysis.patterns import format_trigger_level
 from technical_analysis.resistance import LevelType
 from cache import TickerCache
 from config import (
@@ -884,10 +885,10 @@ def format_live_weights(
         heading = (f"{pretty_tf} Pullback".strip()) or "Pullback"
 
         if name == "pullback_detected":
-            tail = f"Forming — trigger ${level:.2f}" if level else "Forming…"
+            tail = f"Forming — trigger {format_trigger_level(level)}" if level else "Forming…"
             lines.append(f"  {heading:<30s} {_dim('—')}  {_dim('—')} {_y(tail)}")
         elif name == "pullback_pending":
-            tail = f"Resolves at ${level:.2f}" if level else "Resolves…"
+            tail = f"Resolves at {format_trigger_level(level)}" if level else "Resolves…"
             lines.append(f"  {heading:<30s} {_dim('—')}  {_dim('—')} {_dim(tail)}")
         elif resolved_recent:
             lines.append(f"  {heading:<30s} {setup_pct}  {_dim('—')} {_g('Resolved')}")

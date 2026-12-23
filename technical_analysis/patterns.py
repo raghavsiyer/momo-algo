@@ -190,6 +190,21 @@ class MoveStart:
 # Helpers
 # ---------------------------------------------------------------------------
 
+def pullback_trigger_level(candle_high: float) -> float:
+    """Price a pullback setup must trade above: the prior candle's high.
+
+    Under $1 the high is kept exact. A whole cent is 1%+ of price there, so
+    rounding moved the trigger off the real high: RDHL 2026-12-07 fired on
+    0.7301 against a 0.7344 high stored as 0.73. From $1 up it is whole cents.
+    """
+    return candle_high if candle_high < 1.0 else round(candle_high, 2)
+
+
+def format_trigger_level(level: float) -> str:
+    """Trigger level as text, with sub-penny digits under $1."""
+    return f"${level:.4f}" if level < 1.0 else f"${level:.2f}"
+
+
 def _find_pivot_highs(
     highs: np.ndarray,
     n: int,
@@ -808,11 +823,11 @@ def detect_pullback_new_high(
         name="pullback_new_high",
         bias="bullish",
         strength=strength,
-        price_level=round(breakout_level, 2),
+        price_level=pullback_trigger_level(breakout_level),
         timeframe=timeframe,
         candle_count=max(1, breakout_idx - leg_start + 1),
         detail=(
-            f"break of prior pullback high: trigger=${breakout_level:.2f}, "
+            f"break of prior pullback high: trigger={format_trigger_level(breakout_level)}, "
             f"leg_high=${leg_high:.2f}, depth={pullback_depth:.1%}"
         ),
         pullback_depth=round(pullback_depth, 4),
@@ -916,12 +931,12 @@ def detect_pullback_pending(
         name="pullback_pending",
         bias="bullish",
         strength=strength,
-        price_level=round(breakout_level, 2),
+        price_level=pullback_trigger_level(breakout_level),
         timeframe=timeframe,
         candle_count=max(1, end_idx - leg_start + 1),
         detail=(
             f"pullback in progress: leg_open=${leg_open:.2f}, "
-            f"trigger=${breakout_level:.2f}, leg_high=${leg_high:.2f}, "
+            f"trigger={format_trigger_level(breakout_level)}, leg_high=${leg_high:.2f}, "
             f"depth={pullback_depth:.1%}"
         ),
         pullback_depth=round(pullback_depth, 4),
@@ -996,12 +1011,12 @@ def detect_pullback_detected(
         name="pullback_detected",
         bias="bullish",
         strength=strength,
-        price_level=round(breakout_level, 2),
+        price_level=pullback_trigger_level(breakout_level),
         timeframe=timeframe,
         candle_count=max(1, leg_len + 1),
         detail=(
             f"pullback forming: leg_open=${leg_open:.2f}, "
-            f"trigger=${breakout_level:.2f}, "
+            f"trigger={format_trigger_level(breakout_level)}, "
             f"depth={pullback_depth:.1%} (mid-candle)"
         ),
         pullback_depth=round(pullback_depth, 4),

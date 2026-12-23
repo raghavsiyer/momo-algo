@@ -75,6 +75,7 @@ from technical_analysis.patterns import (
     detect_pullback_detected,
     detect_pullback_pending,
     detect_move_start,
+    format_trigger_level,
     _TIMEFRAME_RANK,
     _atr_from_arrays,
     _candle_volume_response,
@@ -2025,9 +2026,9 @@ class DynamicScorer:
         self._breakout_candle_ts = cur_bo.ts if cur_bo is not None else None
         self._breakout_trigger_level = trigger
 
-        detail = f"intracandle break of ${trigger:.2f}"
+        detail = f"intracandle break of {format_trigger_level(trigger)}"
         if name == "pullback_detected":
-            detail = f"V-recovery break of ${trigger:.2f} (no closed red candle)"
+            detail = f"V-recovery break of {format_trigger_level(trigger)} (no closed red candle)"
 
         # Construct a synthetic PatternSignal for _begin_setup_signal
         signal = PatternSignal(
